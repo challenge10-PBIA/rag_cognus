@@ -10,7 +10,7 @@ from types import SimpleNamespace as NS
 import mlflow
 import numpy as np
 import pytest
-from fastapi.testclient import TestClient
+from _auth_client import TestClient
 from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableLambda
 
@@ -134,6 +134,9 @@ class FakeServices(Services):
     def evaluation_logger(self):
         return self.fakes.get("logger") or self.logged.append
 
+    def ml_recorder(self):
+        return self.fakes.get("ml_recorder")
+
     def pleonasm_chat(self):
         return self.fakes.get("pleonasm") or RunnableLambda(boom)
 
@@ -210,7 +213,7 @@ def test_meta_and_profile(client):  # AC-10
     }
     assert "executivo" in {a["id"] for a in meta["audiences"]}
     assert client.get("/v1/profile").json() == {
-        "name": "Você",
+        "name": "Dono",  # spec 042: a conta nova começa com o nome do cadastro
         "daily_goal_minutes": 10,
         "mascot": DEFAULT_MASCOT,
     }
@@ -515,7 +518,8 @@ def test_evaluation_persists_and_interrupted_becomes_error(tmp_path, documents):
     client = TestClient(create_app(FakeServices(tmp_path, documents)))
     done = client.post("/v1/ask", json={"query": "storytelling"}).json()["ask_id"]
     services = FakeServices(tmp_path, documents)
-    services.store.create_evaluation("morto", "2026-01-01T00:00:00", "pending", "qwen")
+    owner = services.store.for_user(client.user_id)  # spec 042: o ask tem dono
+    owner.create_evaluation("morto", "2026-01-01T00:00:00", "pending", "qwen")
     restarted = TestClient(create_app(FakeServices(tmp_path, documents)))
     assert restarted.get(f"/v1/ask/{done}/evaluation").json()["status"] == "done"
     dead = restarted.get("/v1/ask/morto/evaluation").json()
@@ -871,7 +875,7 @@ def test_mascot_options_endpoint(client):  # spec 008 AC-6
 
     got = client.get("/v1/profile/mascot/options")
     assert got.status_code == 200, got.text
-    assert got.json() == {"options": mascot.MASCOT_OPTIONS, "default": mascot.DEFAULT_MASCOT}
+    assert got.json() == mascot.options(level=1)  # spec 038: nível 1 sem sessões
     schemas = client.app.openapi()["components"]["schemas"]
     assert "MascotOptions" in schemas
 
@@ -884,7 +888,7 @@ def test_018_options_lists_figure_first(client):  # spec 018 AC-4
     from rag_cognus import mascot
 
     body = client.get("/v1/profile/mascot/options").json()
-    assert body == {"options": mascot.MASCOT_OPTIONS, "default": mascot.DEFAULT_MASCOT}
+    assert body == mascot.options(level=1)  # spec 038: nível 1 sem sessões
     assert next(iter(body["options"])) == "figure"
     assert body["default"]["figure"] == "masculino"
     schemas = client.app.openapi()["components"]["schemas"]
@@ -1102,7 +1106,7 @@ def test_onboarding_persists_and_store_reopens(tmp_path, documents):  # spec 014
     first.put("/v1/onboarding", json={"step": "microphone"})
     second = TestClient(create_app(FakeServices(tmp_path, documents)))
     assert second.get("/v1/onboarding").json()["step"] == "microphone"
-    assert second.get("/v1/profile").json()["name"] == "Você"  # perfil intocado
+    assert second.get("/v1/profile").json()["name"] == "Dono"  # perfil intocado (spec 042)
 
 
 # ---------- spec 014: consentimento de dados de uso ----------
@@ -1593,3 +1597,143 @@ def test_ask_small_talk_skips_rag_and_judge(tmp_path, documents):  # 037 AC-4
     assert judged == []
     rag = client.post("/v1/ask", json={"query": "Como usar storytelling?"}).json()
     assert rag["kind"] == "rag"
+
+
+# ---------- spec 038: gamificação ----------
+def test_session_returns_reward(client):  # 038 AC-1
+    reward = post_session(client).json()["reward"]
+    assert reward["xp_gained"] > 0 and reward["capped"] is False
+    assert {b["id"] for b in reward["breakdown"]} >= {"base", "qualidade", "primeira_do_dia"}
+    assert reward["total_xp"] == reward["xp_gained"]
+    assert reward["level"]["number"] == 1
+    assert [b["id"] for b in reward["badges_unlocked"]] == ["first_session"]
+    second = post_session(client).json()["reward"]
+    assert "primeira_do_dia" not in {b["id"] for b in second["breakdown"]}
+    assert second["total_xp"] == reward["xp_gained"] + second["xp_gained"]
+
+
+def test_old_session_has_null_reward(client, tmp_path):  # 038 AC-1
+    sid = post_session(client).json()["session_id"]
+    db = sqlite3.connect(tmp_path / "cognus.db")
+    row = json.loads(db.execute("SELECT result_json FROM sessions").fetchone()[0])
+    row.pop("reward")
+    db.execute("UPDATE sessions SET result_json = ?", (json.dumps(row),))
+    db.commit()
+    assert client.get(f"/v1/sessions/{sid}").json()["reward"] is None
+
+
+def test_gamification_endpoint(client):  # 038 AC-4
+    post_session(client)
+    body = client.get("/v1/gamification").json()
+    assert body["total_xp"] > 0 and body["level"]["name"] == "Iniciante"
+    assert len(body["levels"]) == 10 and body["streak_days"] == 1
+    assert {"first_session", "first_sale", "all_modes"} <= {b["id"] for b in body["badges"]}
+    assert any(i["id"] == "coroa" and not i["unlocked"] for i in body["items"])
+
+
+def test_locked_mascot_item_is_rejected(client):  # 038 AC-5
+    opts = client.get("/v1/profile/mascot/options").json()["options"]
+    assert next(o for o in opts["headwear"] if o["id"] == "coroa")["locked"] is True
+    body = {"name": "Lu", "daily_goal_minutes": 10, "mascot": CUSTOM | {"headwear": "coroa"}}
+    response = client.put("/v1/profile", json=body)
+    assert response.status_code == 422 and "nível 9" in response.json()["detail"]
+    assert client.put("/v1/profile", json={**body, "mascot": CUSTOM}).status_code == 200
+
+
+def test_pitch_verdict_adds_xp_when_ready(tmp_path, documents):  # 038 AC-3
+    runner = ManualRunner()
+    client = TestClient(create_app(FakeServices(tmp_path, documents, runner=runner)))
+    sid = post_session(client, mode="pitch_venda", briefing=PITCH_BRIEFING).json()["session_id"]
+    before = client.get(f"/v1/sessions/{sid}").json()["reward"]
+    runner.run_all()  # PITCH_JUDGMENT: "talvez"
+    after = client.get(f"/v1/sessions/{sid}").json()["reward"]
+    assert after["xp_gained"] == before["xp_gained"] + 10
+    assert {"id": "pitch", "label": "Comprador convencido", "xp": 10} in after["breakdown"]
+    assert client.get("/v1/gamification").json()["total_xp"] == after["total_xp"]
+
+
+def test_old_records_are_backfilled_for_xp(client, tmp_path, documents):  # 038 AC-6
+    sid = post_session(client).json()["session_id"]
+    db = sqlite3.connect(tmp_path / "cognus.db")
+    record = json.loads(db.execute("SELECT record_json FROM sessions").fetchone()[0])
+    for key in ("words", "session_id"):
+        record.pop(key)
+    db.execute("UPDATE sessions SET record_json = ?", (json.dumps(record),))
+    db.commit()
+    restarted = TestClient(create_app(FakeServices(tmp_path, documents)))
+    fixed = json.loads(db.execute("SELECT record_json FROM sessions").fetchone()[0])
+    assert fixed["session_id"] == sid and fixed["words"] == 140
+    assert restarted.get("/v1/gamification").json()["total_xp"] > 0
+
+
+def test_recommendations_name_their_pillar(client):  # spec 039 (Stories: história 3)
+    result = post_session(client).json()
+    pillars = {r["kind"]: r.get("pillar") for r in result["recommendations"]}
+    ranked = sorted(result["pillars"], key=lambda n: result["pillars"][n]["score"])
+    assert pillars["strength"] == ranked[-1] and pillars["next_step"] == ranked[0]
+
+
+def test_reward_has_previous_total(client):  # spec 038 (animação da barra)
+    first = post_session(client).json()["reward"]
+    second = post_session(client).json()["reward"]
+    assert first["previous_total_xp"] == 0
+    assert second["previous_total_xp"] == first["total_xp"]
+
+
+# ---------- spec 040: progresso minimalista ----------
+def test_progress_has_modes_and_active_days(client):  # 040 AC-1/AC-2
+    empty = client.get("/v1/progress").json()
+    assert empty["modes"] == [] and empty["active_days"] == 0
+    post_session(client)  # daily_pitch
+    post_session(client, mode="espontanea")
+    post_session(client, mode="espontanea")
+    body = client.get("/v1/progress").json()
+    assert body["active_days"] == 1
+    assert [m["mode"] for m in body["modes"]] == ["espontanea", "daily_pitch"]
+    first = body["modes"][0]
+    assert first["label"] == "Prática Espontânea" and first["minutes"] > 0
+    assert abs(sum(m["share"] for m in body["modes"]) - 1) < 0.01
+
+
+def test_session_list_has_focus_pillar(client):  # 040 AC-3
+    result = post_session(client).json()
+    row = client.get("/v1/sessions").json()[0]
+    ranked = sorted(result["pillars"], key=lambda n: result["pillars"][n]["score"])
+    assert row["focus_pillar"] == ranked[0]
+
+
+# ---------- spec 041 (passo 6): API → Postgres/pgvector ----------
+def test_judged_ask_is_recorded_in_ml_store(tmp_path, documents):  # 041 AC-12
+    calls = []
+    fakes = {"ml_recorder": lambda **kw: calls.append(kw), "logger": lambda payload: "run-1"}
+    client = TestClient(create_app(FakeServices(tmp_path, documents, **fakes)))
+    out = client.post("/v1/ask", json={"query": "Como usar storytelling?"}).json()
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["ask_id"] == out["ask_id"] and call["query"] == "Como usar storytelling?"
+    assert call["run_id"] == "run-1" and call["scored"]["metrics"]
+    assert call["output"]["response"] == out["response"]
+
+
+def test_ml_store_failure_never_breaks_the_ask(tmp_path, documents):  # 041 AC-12
+    def broken(**kw):
+        raise RuntimeError("Postgres fora do ar")
+
+    client = TestClient(create_app(FakeServices(tmp_path, documents, ml_recorder=broken)))
+    out = client.post("/v1/ask", json={"query": "Como usar storytelling?"}).json()
+    assert client.get(f"/v1/ask/{out['ask_id']}/evaluation").json()["status"] == "done"
+
+
+def test_small_talk_is_not_recorded(tmp_path, documents):  # 041 + 037
+    calls = []
+    client = TestClient(
+        create_app(FakeServices(tmp_path, documents, ml_recorder=lambda **kw: calls.append(kw)))
+    )
+    client.post("/v1/ask", json={"query": "opa eae fera"})
+    assert calls == []
+
+
+def test_default_services_skip_ml_store_without_database_url(tmp_path):  # 041
+    services = Services(Settings(), data_dir=tmp_path / "app")
+    assert services.ml_recorder() is None
+    assert type(services.store).__name__ == "SqliteStore"

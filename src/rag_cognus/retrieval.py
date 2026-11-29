@@ -80,7 +80,22 @@ class GoldRetriever:
         self.settings = settings
         self._store = None
         self._bm25 = None
-        if settings.backend == "dense":
+        self._pg = None
+        self.sync_stats = None
+        if settings.backend == "pgvector":
+            # Spec 041: embeddings guardados no Postgres; o start só embute o que mudou.
+            from langchain_ollama import OllamaEmbeddings
+
+            from rag_cognus.vectors import PgVectorIndex
+
+            embedder = embeddings or OllamaEmbeddings(
+                model=settings.embed_model,
+                base_url=settings.ollama_url,
+            )
+            self._pg = PgVectorIndex(settings.database_url, embedder, settings.embed_model)
+            self.sync_stats = self._pg.sync(self.documents)
+            self._by_id = {d.metadata["chunk_id"]: d for d in self.documents}
+        elif settings.backend == "dense":
             from langchain_core.vectorstores import InMemoryVectorStore
             from langchain_ollama import OllamaEmbeddings
 
@@ -109,6 +124,11 @@ class GoldRetriever:
             raise ValueError("k deve ser positivo.")
         if not query.strip() or not tokenize(query):
             return []
+        if self._pg is not None:
+            hits = self._pg.search(query, list(self._by_id), niche, k)
+            return [
+                self._by_id[cid] for cid, score in hits if score >= self.settings.dense_min_score
+            ]
         if self._store is not None:
             hits = self._store.similarity_search_with_score(
                 query,

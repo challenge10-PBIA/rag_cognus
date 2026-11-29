@@ -147,6 +147,7 @@ def evaluate(
     judge=None,
     output_dir: str | Path = "outputs",
     run_name: str | None = None,
+    tags: dict | None = None,
 ) -> dict:
     """Roda os casos, registra traces + notas por pergunta e médias no run do MLflow."""
     if not cases:
@@ -196,7 +197,8 @@ def evaluate(
         run_name=run_name or f"{mode}-{settings.backend}-k{settings.top_k}"
     ) as run:
         mlflow.set_tags({EVAL_TAG: "true", "mode": mode, "judged": str(judged).lower()})
-        payload = json.dumps(sorted((d.id, d.page_content) for d in retriever.documents))
+        if tags:
+            mlflow.set_tags(tags)
         mlflow.log_params(
             {
                 "backend": settings.backend,
@@ -205,7 +207,7 @@ def evaluate(
                 "judge_model": settings.judge if judged else "not_used",
                 "gold_view": settings.gold_view,
                 "gold_chunk_count": len(known),
-                "gold_fingerprint": hashlib.sha256(payload.encode()).hexdigest()[:16],
+                "gold_fingerprint": gold_fingerprint(retriever),
                 "cases": len(cases),
                 "generator_options": (
                     _options_param(settings, "generator", RAG_NUM_PREDICT)
@@ -232,7 +234,12 @@ def evaluate(
         (folder / f"{run.info.run_id}.json").write_text(
             json.dumps({"summary": summary, "results": rows}, ensure_ascii=False, indent=2)
         )
-    return summary
+    return summary | {"rows": rows}
+
+
+def gold_fingerprint(retriever) -> str:
+    payload = json.dumps(sorted((d.id, d.page_content) for d in retriever.documents))
+    return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
 
 def _per_case_rows(df, skip: set[str]) -> dict:
@@ -364,3 +371,238 @@ def log_online_evaluation(settings: Settings, payload: dict) -> str:
         client.set_terminated(run_id, status="FAILED")
         raise
     return run_id
+
+
+# ---------- avaliação incremental (spec 041 §5) ----------
+INCREMENTAL_TAG = "rag_cognus_incremental"
+BASELINE_TAG = "baseline_fingerprint"
+_ROW_COLUMNS = {"case_id", "query", "response"}
+
+
+def _fingerprint(config: dict) -> str:
+    payload = json.dumps(config, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(payload.encode()).hexdigest()[:16]
+
+
+def _prompts_sha(*, generate: bool, judged: bool) -> str:
+    from rag_cognus import chain, judges
+
+    parts = [chain.SYSTEM if generate else "", judges.SYSTEM if judged else ""]
+    return hashlib.sha256("\0".join(parts).encode()).hexdigest()[:16]
+
+
+def config_fingerprint(settings: Settings, retriever, *, mode: str, judged: bool):
+    """Impressão digital do que muda o resultado: modelos, busca, prompts e snapshot da Gold."""
+    generate = mode == "rag"
+    config = {
+        "mode": mode,
+        "judged": judged,
+        "backend": settings.backend,
+        "top_k": settings.top_k,
+        "embed_model": settings.embed_model if settings.backend != "bm25" else None,
+        "dense_min_score": settings.dense_min_score if settings.backend != "bm25" else None,
+        "chat_model": settings.chat_model if generate else None,
+        "generator_options": (
+            _options_param(settings, "generator", RAG_NUM_PREDICT) if generate else None
+        ),
+        "judge_model": settings.judge if judged else None,
+        "judge_options": (_options_param(settings, "judge", JUDGE_NUM_PREDICT) if judged else None),
+        "prompts_sha256": _prompts_sha(generate=generate, judged=judged),
+        "gold_fingerprint": gold_fingerprint(retriever),
+    }
+    return _fingerprint(config), config
+
+
+def online_fingerprint(settings: Settings):
+    """Impressão digital dos asks online (sem o snapshot: a API não o recalcula por ask)."""
+    config = {
+        "mode": "online",
+        "backend": settings.backend,
+        "top_k": settings.top_k,
+        "embed_model": settings.embed_model if settings.backend != "bm25" else None,
+        "chat_model": settings.chat_model,
+        "judge_model": settings.judge,
+        "prompts_sha256": _prompts_sha(generate=True, judged=True),
+    }
+    return _fingerprint(config), config
+
+
+def dataset_digest(cases: list[dict]) -> str:
+    """Versão do dataset pelo conteúdo (o digest do MLflow muda a cada merge)."""
+    items = sorted(
+        (c["case_id"], json.dumps([c["inputs"], c.get("expectations") or {}], sort_keys=True))
+        for c in cases
+    )
+    return hashlib.sha256(json.dumps(items).encode()).hexdigest()[:16]
+
+
+def _experiment_id(client, name: str) -> str:
+    experiment = client.get_experiment_by_name(name)
+    return experiment.experiment_id if experiment else client.create_experiment(name)
+
+
+def _eval_experiment_id(settings: Settings, client) -> str:
+    return settings.experiment_id or _experiment_id(client, settings.experiment)
+
+
+def publish_dataset(settings: Settings, name: str, cases: list[dict], experiment: str):
+    """Espelha os casos num dataset de avaliação do MLflow (upsert por inputs)."""
+    from mlflow import MlflowClient
+    from mlflow.exceptions import MlflowException
+    from mlflow.genai import datasets
+
+    uri = ensure_local_tracking(settings.tracking_uri)
+    if mlflow.get_tracking_uri() != uri:
+        mlflow.set_tracking_uri(uri)
+    experiment_id = _experiment_id(MlflowClient(tracking_uri=uri), experiment)
+    try:
+        dataset = datasets.get_dataset(name=name)
+    except MlflowException:
+        dataset = datasets.create_dataset(name=name, experiment_id=experiment_id)
+    if experiment_id not in (dataset.experiment_ids or []):
+        datasets.add_dataset_to_experiments(dataset.dataset_id, [experiment_id])
+    records = [
+        {
+            "inputs": c["inputs"],
+            "expectations": _expectations(c),
+            "tags": {k: str(v) for k, v in _case_tags(c, "dataset").items() if k != "flow"},
+        }
+        for c in cases
+    ]
+    if records:
+        dataset.merge_records(records)
+    return dataset.dataset_id
+
+
+def _number(value):
+    if isinstance(value, bool):
+        return float(value)
+    if isinstance(value, int | float):
+        return None if value != value else float(value)
+    if isinstance(value, str) and value.lower() in {"yes", "no"}:
+        return 1.0 if value.lower() == "yes" else 0.0
+    return None
+
+
+def per_case_metrics(rows: dict) -> dict[str, dict]:
+    """Tabela por pergunta (colunas -> listas) → {case_id: {métrica: número}}."""
+    names = [n for n in rows if n not in _ROW_COLUMNS]
+    out = {}
+    for i, case_id in enumerate(rows.get("case_id", [])):
+        values = {n: _number(rows[n][i]) for n in names}
+        out[case_id] = {k: v for k, v in values.items() if v is not None}
+    return out
+
+
+def _means(results: dict[str, dict]) -> dict[str, float]:
+    totals: dict[str, list[float]] = {}
+    for metrics in results.values():
+        for name, value in metrics.items():
+            totals.setdefault(name, []).append(float(value))
+    return {name: sum(v) / len(v) for name, v in sorted(totals.items())}
+
+
+def compare_fingerprints(ml, dataset: str, current: str, against: str) -> dict:
+    """Médias por métrica só nos casos avaliados pelas duas impressões digitais."""
+    a, b = ml.results(current, dataset), ml.results(against, dataset)
+    common = sorted(set(a) & set(b))
+    mean_a = _means({c: a[c] for c in common})
+    mean_b = _means({c: b[c] for c in common})
+    metrics = {
+        name: {
+            "current": mean_a[name],
+            "against": mean_b[name],
+            "delta": mean_a[name] - mean_b[name],
+        }
+        for name in mean_a
+        if name in mean_b
+    }
+    return {"current": current, "against": against, "common": len(common), "metrics": metrics}
+
+
+def baseline_fingerprint(settings: Settings) -> str | None:
+    from mlflow import MlflowClient
+
+    client = MlflowClient(tracking_uri=ensure_local_tracking(settings.tracking_uri))
+    experiment = client.get_experiment(_eval_experiment_id(settings, client))
+    return experiment.tags.get(BASELINE_TAG)
+
+
+def promote_baseline(settings: Settings, fingerprint: str) -> None:
+    from mlflow import MlflowClient
+
+    client = MlflowClient(tracking_uri=ensure_local_tracking(settings.tracking_uri))
+    client.set_experiment_tag(_eval_experiment_id(settings, client), BASELINE_TAG, fingerprint)
+
+
+def evaluate_incremental(
+    cases: list[dict],
+    dataset: str,
+    retriever,
+    settings: Settings,
+    ml,
+    pipeline=None,
+    judge=None,
+    evaluate_fn=evaluate,
+) -> dict:
+    """Avalia só os casos sem resultado para a configuração atual e loga o acumulado.
+
+    O run traz `cumulative/<métrica>` (todos os casos desta impressão digital), `cases_new`,
+    `cases_total` e, com linha de base, `delta/<métrica>` nos casos em comum.
+    """
+    from mlflow import MlflowClient
+    from mlflow.entities import Metric
+
+    if not cases:
+        raise ValueError("Conjunto de avaliação vazio.")
+    configure_tracking(settings)
+    mode = "rag" if pipeline else "retrieval"
+    judged = bool(pipeline and judge)
+    fingerprint, config = config_fingerprint(settings, retriever, mode=mode, judged=judged)
+    ml.register_fingerprint(fingerprint, config)
+    done = ml.results(fingerprint, dataset)
+    todo = [c for c in cases if c["case_id"] not in done]
+    baseline = baseline_fingerprint(settings)
+    tags = {
+        INCREMENTAL_TAG: "true",
+        "dataset": dataset,
+        "config_fingerprint": fingerprint,
+        "dataset_digest": dataset_digest(cases),
+    }
+    if baseline:
+        tags[BASELINE_TAG] = baseline
+    run_name = f"incr-{dataset}-{fingerprint[:8]}"
+    if todo:
+        summary = evaluate_fn(
+            todo, retriever, settings, pipeline=pipeline, judge=judge, run_name=run_name, tags=tags
+        )
+        run_id = summary["run_id"]
+        ml.save_results(fingerprint, dataset, run_id, per_case_metrics(summary["rows"]))
+    else:
+        with mlflow.start_run(run_name=run_name) as run:
+            mlflow.set_tags(tags | {EVAL_TAG: "true", "mode": mode})
+        run_id = run.info.run_id
+    ids = {c["case_id"] for c in cases}
+    current = {cid: m for cid, m in ml.results(fingerprint, dataset).items() if cid in ids}
+    cumulative = _means(current)
+    delta = {}
+    if baseline and baseline != fingerprint:
+        table = compare_fingerprints(ml, dataset, fingerprint, baseline)
+        delta = {name: row["delta"] for name, row in table["metrics"].items()}
+    now = int(time.time() * 1000)
+    values = {"cases_new": float(len(todo)), "cases_total": float(len(current))}
+    values |= {f"cumulative/{k}": v for k, v in cumulative.items()}
+    values |= {f"delta/{k}": v for k, v in delta.items()}
+    client = MlflowClient(tracking_uri=ensure_local_tracking(settings.tracking_uri))
+    client.log_batch(run_id, metrics=[Metric(k, v, now, 0) for k, v in values.items()])
+    return {
+        "run_id": run_id,
+        "dataset": dataset,
+        "config_fingerprint": fingerprint,
+        "baseline_fingerprint": baseline,
+        "dataset_digest": tags["dataset_digest"],
+        "cases_new": len(todo),
+        "cases_total": len(current),
+        "cumulative": cumulative,
+        "delta": delta,
+    }

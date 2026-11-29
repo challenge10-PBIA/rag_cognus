@@ -36,3 +36,12 @@ pertencem a um vocabulário fechado de conversa. Na dúvida, vai para o RAG.
 ## Fora de escopo
 - Classificação por LLM ou embeddings (fica para quando a regra errar na prática).
 - Memória de conversa entre mensagens.
+
+## Validação real (2026-11-29)
+Frases ditas pelo usuário (transcritas pelo Whisper e guardadas nos traces do MLflow) ainda iam
+para a base: "Tudo bem com você?", "Ei, Cognos!" e "Você consegue falar comigo, tipo, e aí,
+beleza? Como é que você tá?". Causas: faltavam palavras de ligação ("com", "comigo"), vícios de
+fala ("tipo", "né") e as grafias do Whisper para o nome ("Cognos"), e o limite de 8 palavras era
+curto para fala. Ajuste: vocabulário ampliado, limite de 14 palavras, nome corrigido para
+"Cognus" antes do modelo e instrução para nunca comentar erros de grafia. Testado no container:
+as três viram `conversa`; "Oi, como eu melhoro minha voz para reuniões?" segue para o RAG.

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from rag_cognus import feedback, progress
+from rag_cognus import feedback
 
 CHUNKS = {
     "c1": "Respire antes de cada frase. Isso dá ritmo à fala e evita atropelos.",
@@ -152,13 +152,15 @@ def test_ac3_shape_and_priority():  # AC-3
 def test_ac4_gold_query_and_anchored_subs():  # AC-4
     retriever = FakeRetriever()
     recs = build(analysis(pace=40, diction=60), [occ("tipo")], retriever=retriever)
-    assert retriever.calls == [
-        (progress.CHALLENGES["pace"]["query"], 3),
+    assert retriever.calls == [  # spec 039: consultas focadas no problema
+        (feedback.GUIDED_QUERIES["pace"], 3),
         (feedback.DICTION_QUERY, 3),
-        (progress.CHALLENGES["fillers"]["query"] + " tipo", 3),
+        (feedback.GUIDED_QUERIES["fillers"] + " tipo", 3),
     ]
+    # Spec 039: só entra sub-dica com frase ligada ao foco; nenhum trecho fake fala de dicção.
+    assert [len(r["subs"]) >= 1 for r in recs] == [r["pillar"] != "diction" for r in recs]
     for r in recs:
-        assert 1 <= len(r["subs"]) <= 3 and r["sources_available"] is True
+        assert len(r["subs"]) <= 3 and r["sources_available"] is True
         for sub in r["subs"]:
             assert set(sub) == {"text", "source", "excerpt"}
             cid = sub["source"]["chunk_id"]
@@ -166,21 +168,36 @@ def test_ac4_gold_query_and_anchored_subs():  # AC-4
             assert sub["excerpt"] in CHUNKS[cid] and len(sub["excerpt"]) <= 240
 
 
-def test_ac5_deterministic_subs_without_chat():  # AC-5
-    long = "a" * 300 + ". fim."
-    CHUNKS["c9"] = long
+def test_ac5_deterministic_subs_without_chat():  # AC-5 (refeito pela spec 039)
+    noisy = {
+        # fragmento curto, índice e frase de outro assunto com uma palavra por linha
+        "c8": "contando um segredo. Referências ....................................... 12 "
+        "ou\nopiniões\nde\nmaneira\nclara,\nela\nutiliza\nsarcasmo\ne\nironia.",
+        "c9": "Introdução ao tema. Treine o ritmo da fala com respiração diafragmática "
+        "antes de começar a apresentar para o público.",
+    }
+    CHUNKS.update(noisy)
     try:
-        recs = build(analysis(pace=40), retriever=FakeRetriever(("c1", "c2", "c9")))
+        recs = build(analysis(pace=40), retriever=FakeRetriever(("c1", "c8", "c9")))
     finally:
-        del CHUNKS["c9"]
+        for key in noisy:
+            del CHUNKS[key]
     subs = recs[0]["subs"]
-    assert [s["text"] for s in subs] == [
-        "Respire antes de cada frase.",
-        "Pausas curtas reforçam a mensagem!",
-        "a" * 200,
-    ]
-    assert all(s["excerpt"] == s["text"] for s in subs)
-    assert [s["source"]["chunk_id"] for s in subs] == ["c1", "c2", "c9"]
+    assert [s["source"]["chunk_id"] for s in subs] == ["c1", "c9"]  # spec 039 AC-2
+    assert subs[1]["text"] == (  # AC-1: a frase do trecho mais ligada ao foco, não a primeira
+        "Treine o ritmo da fala com respiração diafragmática antes de começar a apresentar "
+        "para o público."
+    )
+    assert all(s["excerpt"] == s["text"] and "\n" not in s["text"] for s in subs)
+
+
+def test_039_source_titles_are_readable():  # spec 039 AC-3
+    raw = "Apostila de Comunicação — Apostila%20-%20Orat%C3%B3ria%20Avan%C3%A7ada.pdf"
+    assert feedback.clean_title(raw) == "Apostila de Comunicação — Apostila - Oratória Avançada"
+    assert feedback.clean_title("Guia de Linguagem Simples — Anvisa") == (
+        "Guia de Linguagem Simples — Anvisa"
+    )
+    assert feedback.clean_title(None) is None
 
 
 def test_ac6_llm_output_validated_and_fallback():  # AC-6
@@ -286,3 +303,33 @@ def test_exhausted_catalog_does_not_repeat_even_when_llm_requests_it():
         exercises_fn=catalog,
     )
     assert [[e["id"] for e in r["exercises"]] for r in recs] == [["shared"], []]
+
+
+def test_039_drops_questions_headings_duplicates_and_clinical_text():  # spec 039 AC-2
+    focus = feedback._stems(feedback.GUIDED_QUERIES["fillers"])
+    text = (
+        "IDENTIFIQUE OS VÍCIOS DE LINGUAGEM E AS PAUSAS PREENCHIDAS. "
+        "As pausas preenchidas e os vícios de linguagem ajudaram? "
+        "Disfluências e vícios de linguagem exigem avaliação clínica da gagueira. "
+        "• Troque os vícios de linguagem por uma pausa em silêncio antes da próxima ideia."
+    )
+    assert feedback._best_sentence(text, focus, "fillers") == (
+        "Troque os vícios de linguagem por uma pausa em silêncio antes da próxima ideia."
+    )
+    assert feedback._best_sentence("A linguagem corporal mostra hesitação.", focus) is None
+
+
+def test_039_cleans_cut_starts_citations_and_merged_items():  # spec 039 AC-1/AC-2
+    focus = feedback._stems(feedback.GUIDED_QUERIES["clarity"])
+    cut = "de linguagem clara e frases curtas deixam a mensagem objetiva para todos."
+    assert feedback._best_sentence(cut, focus) is None
+    cited = "(Silva, 2019) Use frases curtas e linguagem clara para deixar a mensagem objetiva."
+    assert feedback._best_sentence(cited, focus) == (
+        "Use frases curtas e linguagem clara para deixar a mensagem objetiva."
+    )
+    merged = (
+        "✓ Use linguagem objetiva e clara em frases curtas • Faça reuniões semanais com a equipe"
+    )
+    assert (
+        feedback._best_sentence(merged, focus) == "Use linguagem objetiva e clara em frases curtas."
+    )

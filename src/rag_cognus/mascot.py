@@ -58,9 +58,54 @@ DEFAULT_MASCOT: dict = {
     "shirt": "menta",
 }
 
+# Spec 038: cosméticos desbloqueados por nível (pele e figura nunca bloqueiam).
+UNLOCKABLE: list[dict] = [
+    {
+        "slot": "headwear",
+        "id": "headset",
+        "label": "Headset de palestrante",
+        "hex": None,
+        "unlock_level": 2,
+    },
+    {"slot": "shirt", "id": "dourada", "label": "Dourada", "hex": "#D4A72C", "unlock_level": 3},
+    {
+        "slot": "headwear",
+        "id": "chapeu_formatura",
+        "label": "Chapéu de formatura",
+        "hex": None,
+        "unlock_level": 5,
+    },
+    {"slot": "shirt", "id": "vinho", "label": "Vinho", "hex": "#7A2E3A", "unlock_level": 6},
+    {
+        "slot": "headwear_color",
+        "id": "dourado",
+        "label": "Dourado",
+        "hex": "#D4A72C",
+        "unlock_level": 7,
+    },
+    {"slot": "shirt", "id": "galaxia", "label": "Galáxia", "hex": "#3B2A6B", "unlock_level": 8},
+    {"slot": "headwear", "id": "coroa", "label": "Coroa", "hex": None, "unlock_level": 9},
+]
+_UNLOCK_AT = {(o["slot"], o["id"]): o["unlock_level"] for o in UNLOCKABLE}
+
 IDS: dict[str, tuple[str, ...]] = {
-    field: tuple(o["id"] for o in options) for field, options in MASCOT_OPTIONS.items()
+    field: tuple(o["id"] for o in options)
+    + tuple(o["id"] for o in UNLOCKABLE if o["slot"] == field)
+    for field, options in MASCOT_OPTIONS.items()
 }
+
+
+def unlockables() -> list[dict]:
+    return copy.deepcopy(UNLOCKABLE)
+
+
+def locked_item(chosen: dict, level: int) -> tuple[str, str, int] | None:
+    """Primeiro item escolhido acima do nível do usuário: (campo, id, nível necessário)."""
+    for field, value in (chosen or {}).items():
+        needed = _UNLOCK_AT.get((field, value), 0)
+        if needed > level:
+            return field, value, needed
+    return None
 
 
 def normalize(raw: object) -> dict:
@@ -74,6 +119,19 @@ def normalize(raw: object) -> dict:
     }
 
 
-def options() -> dict:
-    """Corpo de `GET /v1/profile/mascot/options` (cópia: quem recebe pode mutar)."""
-    return {"options": copy.deepcopy(MASCOT_OPTIONS), "default": dict(DEFAULT_MASCOT)}
+def options(level: int | None = None) -> dict:
+    """Corpo de `GET /v1/profile/mascot/options`; com `level`, marca o que está bloqueado.
+
+    Spec 038: cada opção traz `unlock_level` (0 = livre) e `locked`; sem `level`, nada bloqueia.
+    """
+    palette = {}
+    for field, base in MASCOT_OPTIONS.items():
+        rows = [dict(o, unlock_level=0) for o in base] + [
+            {k: o[k] for k in ("id", "label", "hex", "unlock_level")}
+            for o in UNLOCKABLE
+            if o["slot"] == field
+        ]
+        palette[field] = [
+            r | {"locked": level is not None and r["unlock_level"] > level} for r in rows
+        ]
+    return {"options": palette, "default": dict(DEFAULT_MASCOT)}

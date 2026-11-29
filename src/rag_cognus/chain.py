@@ -7,8 +7,9 @@ from langchain_core.output_parsers import JsonOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from rag_cognus import small_talk
+from rag_cognus import small_talk, trace_owner
 from rag_cognus.config import Settings
+from rag_cognus.feedback import clean_title
 from rag_cognus.llm import llm_attributes, make_ollama, tag_llm_span, trace_tags
 from rag_cognus.retrieval import GoldRetriever
 
@@ -155,7 +156,8 @@ class RagPipeline:
             with mlflow.start_span(name="conversa", span_type="CHAIN") as span:
                 span.set_inputs({"query": query})
                 mlflow.update_current_trace(
-                    tags=trace_tags(self.settings, "conversa"), request_preview=query
+                    tags=trace_tags(self.settings, "conversa") | trace_owner.tags(),
+                    request_preview=query,
                 )
                 text = small_talk.reply(self.settings, self.small_talk_chat, query)
                 span.set_outputs({"response": text})
@@ -164,7 +166,7 @@ class RagPipeline:
         with mlflow.start_span(name="rag_cognus", span_type="CHAIN") as span:
             span.set_inputs({"query": query, "niche": niche})
             mlflow.update_current_trace(
-                tags=trace_tags(self.settings, "rag"), request_preview=query
+                tags=trace_tags(self.settings, "rag") | trace_owner.tags(), request_preview=query
             )
             try:
                 result = self._answer(query, niche)
@@ -198,7 +200,7 @@ class RagPipeline:
                 "fontes": [
                     {
                         "chunk_id": cid,
-                        "titulo": by_id[cid].metadata.get("title"),
+                        "titulo": clean_title(by_id[cid].metadata.get("title")),
                         "nicho": _niche(by_id[cid].metadata, niche),
                         "url": by_id[cid].metadata.get("source_url"),
                         "trecho": _excerpt(excerpts.get(cid, ""), by_id[cid].page_content),
@@ -219,7 +221,7 @@ class RagPipeline:
                 {
                     "chunk_id": d.id,
                     "source_url": d.metadata.get("source_url"),
-                    "title": d.metadata.get("title"),
+                    "title": clean_title(d.metadata.get("title")),
                     "audience": d.metadata.get("audience"),
                 }
                 for d in documents

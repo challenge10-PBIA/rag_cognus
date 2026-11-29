@@ -258,7 +258,8 @@ def test_015_install_sugere_um_slot_e_mesmo_contexto(tmp_path):
 
 # AC-7
 def test_015_docs_de_desempenho():
-    root = ROOT / "README.md"
+    # Spec 019 (2026-11-29): o README virou o guia de "como rodar"; os ajustes foram para o guia.
+    root = ROOT / "docs" / "guia-avancado.md"
     for path in (HERMES / "README.md", root):
         text = path.read_text(encoding="utf-8")
         assert "Ajustes por hardware" in text, path

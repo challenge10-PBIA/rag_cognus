@@ -1,5 +1,5 @@
 import pytest
-from fastapi.testclient import TestClient
+from _auth_client import TestClient
 from langchain_core.documents import Document
 
 from rag_cognus.api.app import Services, create_app

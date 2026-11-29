@@ -1,0 +1,86 @@
+# Backend do Cognus com um comando (specs 019 e 041).
+#   Subir tudo:     docker compose up -d --build
+#   Derrubar tudo:  docker compose down          (os dados ficam nos volumes)
+# O Ollama fica fora, no Mac: a API e o MLflow o acessam em host.docker.internal:11434.
+name: cognus
+
+x-backend: &backend
+  build: .
+  image: cognus-backend:latest
+  restart: unless-stopped
+  env_file: .env
+  volumes:
+    - ./.cache:/app/.cache # Gold, catálogo fonético, áudios, voz Piper, artefatos do MLflow
+    - cognus_hf:/cache/hf # modelo do Whisper (baixado na 1ª transcrição)
+
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.7-pg18
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: cognus
+      POSTGRES_DB: cognus
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD no .env}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      # PostgreSQL 18: a imagem guarda os dados em /var/lib/postgresql/18/docker.
+      - cognus_pgdata:/var/lib/postgresql
+      - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cognus -d cognus"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  mlflow:
+    <<: *backend
+    command:
+      - rag-cognus
+      - mlflow-local
+      - --host
+      - 0.0.0.0
+      - --port
+      - "5001"
+      - --allowed-hosts
+      - mlflow,mlflow:5001,localhost,localhost:5001,127.0.0.1,127.0.0.1:5001
+    environment:
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      MLFLOW_BACKEND_STORE_URI: postgresql+psycopg://cognus:${POSTGRES_PASSWORD}@postgres:5432/mlflow
+      DATABASE_ALLOWED_HOSTS: postgres
+    ports:
+      - "127.0.0.1:5001:5001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:5001/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  api:
+    <<: *backend
+    command: ["rag-cognus", "api", "--host", "0.0.0.0", "--port", "8001"]
+    environment:
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      DATABASE_URL: postgresql://cognus:${POSTGRES_PASSWORD}@postgres:5432/cognus
+      DATABASE_ALLOWED_HOSTS: postgres
+      MLFLOW_TRACKING_URI: http://mlflow:5001
+      MLFLOW_ALLOWED_HOSTS: mlflow
+    ports:
+      - "8001:8001" # todas as interfaces: o celular acessa pelo IP do Mac na rede Wi-Fi
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mlflow:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8001/v1/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+
+volumes:
+  cognus_pgdata:
+  cognus_hf:

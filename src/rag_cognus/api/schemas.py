@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, computed_field
 
 from rag_cognus.agents.schemas import AdaptationDraft, AudienceProfile, SynthesisDraft
 from rag_cognus.coach import TOPICS as COACH_TOPICS
@@ -82,6 +82,8 @@ class MascotOption(BaseModel):
     id: str
     label: str
     hex: str | None
+    unlock_level: int = 0  # spec 038: nível que libera o item (0 = livre)
+    locked: bool = False
 
 
 class MascotPalette(BaseModel):
@@ -342,6 +344,7 @@ class Recommendation(BaseModel):
     title: str
     text: str
     sources: list[Source] = []
+    pillar: Literal["pace", "pauses", "fillers", "clarity"] | None = None  # spec 039: foco
 
 
 # ---------- feedback guiado (spec 006) ----------
@@ -436,6 +439,69 @@ ModeResult = Annotated[PitchResult | ObjectionResult, Field(discriminator="kind"
 ModeResultStatus = Literal["none", "pending", "ready", "error"]
 
 
+class XpLevel(BaseModel):
+    number: int
+    name: str
+    xp_floor: int
+    xp_next: int | None
+    progress: float
+
+
+class XpItem(BaseModel):
+    id: Literal["base", "qualidade", "primeira_do_dia", "sequencia", "desafio", "pitch", "objecao"]
+    label: str
+    xp: int
+
+
+class Badge(BaseModel):
+    id: str
+    icon: str
+    title: str
+    description: str
+    unlocked: bool
+    progress: int
+    target: int
+
+
+class MascotItem(BaseModel):
+    slot: Literal["headwear", "shirt", "headwear_color"]
+    id: str
+    label: str
+    hex: str | None
+    unlock_level: int
+    unlocked: bool
+
+
+class Reward(BaseModel):
+    """XP e desbloqueios desta sessão (spec 038)."""
+
+    xp_gained: int
+    breakdown: list[XpItem]
+    capped: bool
+    cap_reason: str | None
+    total_xp: int
+    previous_total_xp: int  # antes desta sessão: a barra anima a partir daqui
+    level: XpLevel
+    level_up: bool
+    badges_unlocked: list[Badge]
+    items_unlocked: list[MascotItem]
+
+
+class LevelStep(BaseModel):
+    number: int
+    name: str
+    xp_floor: int
+
+
+class Gamification(BaseModel):
+    total_xp: int
+    level: XpLevel
+    levels: list[LevelStep]
+    streak_days: int
+    badges: list[Badge]
+    items: list[MascotItem]
+
+
 class SessionResult(BaseModel):
     exercise_id: str | None = None
     phoneme_id: str | None = None
@@ -465,6 +531,7 @@ class SessionResult(BaseModel):
     mode_result_status: ModeResultStatus = "none"
     mode_result: ModeResult | None = None
     mode_result_error: str | None = None
+    reward: Reward | None = None  # spec 038; sessões antigas: None
 
 
 class ScenarioBadge(BaseModel):
@@ -485,6 +552,7 @@ class SessionSummary(BaseModel):
     index: int
     headline: str
     scenario: ScenarioBadge | None = None  # spec 034: selo no histórico
+    focus_pillar: Literal["pace", "pauses", "fillers", "clarity"] | None = None  # spec 040
 
 
 class Challenge(BaseModel):
@@ -555,6 +623,13 @@ class Guidance(BaseModel):
     sources: list[Source] = []
 
 
+class ModeShare(BaseModel):
+    mode: str
+    label: str
+    minutes: float
+    share: float  # 0–1 do tempo falado no período (spec 040)
+
+
 class Progress(BaseModel):
     period: Literal["week", "month", "quarter"]
     bars: list[Bar]
@@ -572,6 +647,8 @@ class Progress(BaseModel):
     streak_days: int
     achievements: list[Achievement]
     guidance: list[Guidance]
+    modes: list[ModeShare] = []  # spec 040 AC-1
+    active_days: int = 0  # spec 040 AC-2
 
 
 class Habit(BaseModel):
@@ -677,3 +754,70 @@ class Privacy(BaseModel):
     decided_at: str | None
     policy_version: int
     decided_version: int | None
+
+
+# ---------- login e cadastro (spec 042) ----------
+# Senhas e tokens recebidos são SecretStr: nunca aparecem em repr, log ou erro de validação.
+EMAIL_PATTERN = r"^\s*[^@\s]+@[^@\s]+\.[^@\s]+\s*$"
+
+
+class RegisterIn(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    email: str = Field(max_length=254, pattern=EMAIL_PATTERN)
+    password: SecretStr = Field(max_length=256)
+    accept_privacy: bool
+    privacy_version: int = Field(ge=1)
+
+
+class LoginIn(BaseModel):
+    email: str = Field(max_length=254)
+    password: SecretStr = Field(max_length=256)
+
+
+class RefreshIn(BaseModel):
+    refresh_token: SecretStr = Field(max_length=200)
+
+
+class PasswordIn(BaseModel):
+    current_password: SecretStr = Field(max_length=256)
+    new_password: SecretStr = Field(max_length=256)
+    # Opcional: a sessão deste aparelho continua; as demais são encerradas.
+    refresh_token: SecretStr | None = Field(default=None, max_length=200)
+
+
+class DeleteAccountIn(BaseModel):
+    password: SecretStr = Field(max_length=256)
+
+
+class DeletionOut(BaseModel):
+    """Resumo da exclusão (spec 043): contagens por tipo de dado e data."""
+
+    deleted: dict[str, int]
+    deleted_at: str
+    account: bool
+
+
+class User(BaseModel):
+    id: str
+    name: str
+    email: str
+    created_at: str
+
+
+class Me(BaseModel):
+    user: User
+
+
+class AuthTokens(BaseModel):
+    user: User
+    access_token: str
+    refresh_token: str
+    token_type: Literal["bearer"] = "bearer"
+    expires_in: int = Field(description="Validade do access token, em segundos (900 = 15 min).")
+
+
+class AuthErrorOut(BaseModel):
+    detail: str
+    code: str
+    retry_after: int | None = None
+    rules: list[str] | None = None

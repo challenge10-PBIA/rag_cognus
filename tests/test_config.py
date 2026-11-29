@@ -359,3 +359,58 @@ def test_experiment_id_from_env(monkeypatch):  # spec 036 AC-1
     assert Settings.from_env().experiment_id == ""
     monkeypatch.setenv("MLFLOW_EXPERIMENT_ID", " 2 ")
     assert Settings.from_env().experiment_id == "2"
+
+
+# ---------- spec 041: Postgres ----------
+def test_database_url_only_on_loopback():  # 041 AC-3
+    with pytest.raises(ValueError, match="DATABASE_URL"):
+        Settings(database_url="postgresql://cognus:x@db.example.com:5432/cognus")
+    with pytest.raises(ValueError, match="DATABASE_URL"):
+        Settings(database_url="mysql://cognus:x@127.0.0.1/cognus")
+    ok = Settings(database_url="postgresql+psycopg://cognus:x@localhost:5432/cognus")
+    assert "x@" not in repr(ok)  # a senha nunca aparece em logs/repr
+
+
+def test_retriever_default_follows_database_url(monkeypatch):  # 041 decisão 2
+    monkeypatch.delenv("RAG_RETRIEVER", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    assert Settings.from_env().backend == "bm25"
+    monkeypatch.setenv("DATABASE_URL", "postgresql://cognus:x@127.0.0.1:5432/cognus")
+    assert Settings.from_env().backend == "pgvector"
+    monkeypatch.setenv("RAG_RETRIEVER", "dense")  # valor explícito vence
+    assert Settings.from_env().backend == "dense"
+
+
+def test_pgvector_requires_database_url():  # 041 AC-9
+    with pytest.raises(ValueError, match="DATABASE_URL"):
+        Settings(backend="pgvector")
+
+
+# ---------- spec 019: nomes de serviço do Docker Compose ----------
+def test_compose_service_names_are_allowed_only_when_listed(monkeypatch):  # 019 AC-A
+    from rag_cognus.config import ensure_local_database, ensure_local_tracking
+
+    monkeypatch.delenv("MLFLOW_ALLOWED_HOSTS", raising=False)
+    monkeypatch.delenv("DATABASE_ALLOWED_HOSTS", raising=False)
+    with pytest.raises(ValueError):
+        ensure_local_tracking("http://mlflow:5001")
+    with pytest.raises(ValueError):
+        ensure_local_database("postgresql://cognus:x@postgres:5432/cognus")
+    monkeypatch.setenv("MLFLOW_ALLOWED_HOSTS", "mlflow")
+    monkeypatch.setenv("DATABASE_ALLOWED_HOSTS", "postgres")
+    assert ensure_local_tracking("http://mlflow:5001") == "http://mlflow:5001"
+    url = "postgresql+psycopg://cognus:x@postgres:5432/mlflow"
+    assert ensure_local_database(url) == url
+    with pytest.raises(ValueError):
+        ensure_local_tracking("databricks://perfil")
+    with pytest.raises(ValueError):
+        ensure_local_database("postgresql://cognus:x@db.example.com:5432/cognus")
+
+
+@pytest.mark.parametrize("bad", ["databricks.com", "10.0.0.5", "mlflow:5001", "http://mlflow"])
+def test_allowed_hosts_reject_non_service_names(monkeypatch, bad):  # 019 AC-A
+    from rag_cognus.config import ensure_local_tracking
+
+    monkeypatch.setenv("MLFLOW_ALLOWED_HOSTS", bad)
+    with pytest.raises(ValueError, match="MLFLOW_ALLOWED_HOSTS"):
+        ensure_local_tracking("http://mlflow:5001")

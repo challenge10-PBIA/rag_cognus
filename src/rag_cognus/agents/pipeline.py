@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import mlflow
 
+from rag_cognus import trace_owner
 from rag_cognus.agents.communication import CommunicationAgent
 from rag_cognus.agents.evidence import EvidenceAgent, synthesis_text
 from rag_cognus.agents.schemas import AudienceProfile
@@ -41,5 +42,7 @@ class EvidenceToAudience:
             # Depois dos filhos: eles também marcam flow/agent e as prévias no mesmo trace.
             tags = trace_tags(self.evidence_agent.settings, "pipeline")
             tags |= {"agent": "pipeline", "audience": profile.audience}
-            mlflow.update_current_trace(tags=tags, request_preview=topic, response_preview=response)
+            mlflow.update_current_trace(
+                tags=tags | trace_owner.tags(), request_preview=topic, response_preview=response
+            )
         return {"evidence": evidence, "communication": communication}

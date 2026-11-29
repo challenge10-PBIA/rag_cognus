@@ -169,7 +169,23 @@ def summary(
             for k, v in now_pillars.items()
         },
         "bar_goal_minutes": float(goal_minutes * size) if goal_minutes else None,
+        # Spec 040: rosca "tempo por modo" e atalho "Constância".
+        "modes": _mode_minutes(current),
+        "active_days": len({_day(s) for s in current}),
     }
+
+
+def _mode_minutes(sessions: list[dict]) -> list[dict]:
+    totals: dict[str, float] = {}
+    for s in sessions:
+        mode = s.get("mode") or "espontanea"
+        totals[mode] = totals.get(mode, 0.0) + s["duration_seconds"]
+    grand = sum(totals.values())
+    return [
+        {"mode": mode, "minutes": round(sec / 60, 1), "share": round(sec / grand, 3)}
+        for mode, sec in sorted(totals.items(), key=lambda kv: -kv[1])
+        if grand > 0
+    ]
 
 
 def _rounded(means: dict) -> dict:

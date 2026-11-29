@@ -16,7 +16,7 @@ from langchain_core.output_parsers import JsonOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 from pydantic import BaseModel
 
-from rag_cognus import progress
+from rag_cognus import progress, trace_owner
 from rag_cognus.config import Settings
 from rag_cognus.llm import llm_attributes, make_ollama, tag_llm_span, trace_tags
 from rag_cognus.speech_analysis import LONG_SILENCE, PACE_RANGE, PAUSE_RANGE, PILLAR_NAMES
@@ -437,7 +437,7 @@ class MascotCoach:
         with mlflow.start_span(name="mascot_agent", span_type="AGENT") as span:
             span.set_inputs({"topic": topic, "facts": topic_facts})
             tags = trace_tags(self.settings, "mascot") | {"agent": "mascot", "topic": topic}
-            mlflow.update_current_trace(tags=tags, request_preview=topic)
+            mlflow.update_current_trace(tags=tags | trace_owner.tags(), request_preview=topic)
             result = self._explain(topic, topic_facts, mood)
             span.set_outputs(
                 {"response": result["text"], "mood": result["mood"], "source": result["source"]}

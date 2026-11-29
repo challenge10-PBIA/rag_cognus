@@ -25,6 +25,7 @@ MLflow **local** (`http://127.0.0.1:5001`; URIs `databricks://` são proibidas).
 | `progress.py` | Streak, períodos, nível, conquistas, desafios | `tests/test_progress.py` |
 | `mascot.py` | Paleta fechada do mascote do perfil (spec 008) | `tests/test_mascot.py` |
 | `coach.py` | Mascote coach: dicas por regras, fatos e explicações com guarda de números (spec 013) | `tests/test_coach.py` |
+| `auth/` | Login (spec 042): Argon2id, JWT 15 min, refresh rotacionado, limite de tentativas | `tests/test_auth.py`, `tests/test_auth_api.py` |
 | `cli.py` | Comando `rag-cognus` | — |
 
 ## Comandos

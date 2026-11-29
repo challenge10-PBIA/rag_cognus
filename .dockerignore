@@ -1,0 +1,22 @@
+# Segredos e dados locais nunca entram na imagem (spec 019 AC-C).
+.env
+.env.*
+.venv
+.cache
+mlruns
+mlartifacts
+*.db
+.git
+.github
+.hermes-runs
+__pycache__
+.pytest_cache
+.ruff_cache
+audios
+notebooks
+docs
+specs
+tests
+hermes
+infra
+*.egg-info

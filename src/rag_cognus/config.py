@@ -15,6 +15,10 @@ NICHOS = (
 )
 
 
+BACKENDS = ("bm25", "dense", "pgvector")
+LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+
+
 def qualified_name(value: str) -> str:
     if not re.fullmatch(r"[A-Za-z_]\w*\.[A-Za-z_]\w*\.[A-Za-z_]\w*", value):
         raise ValueError("Informe um nome catalogo.schema.objeto, sem SQL adicional.")
@@ -85,11 +89,22 @@ class Settings:
     elevenlabs_speed: float = 0.95
     tts_timeout: float = 20.0
     voice_cache_dir: str = ".cache/voice"
+    # PostgreSQL local (spec 041). Vazio = SQLite em .cache/app; tem senha: fora do repr.
+    database_url: str = field(default="", repr=False)
+    # Login (spec 042): segredo HS256 do access token; fora do repr. Mínimo 32 bytes.
+    # Lido do ambiente também no `Settings()` puro, como nos testes (o conftest define um).
+    auth_jwt_secret: str = field(
+        default_factory=lambda: os.getenv("AUTH_JWT_SECRET", "").strip(), repr=False
+    )
 
     def __post_init__(self):
         qualified_name(self.gold_view)
-        if self.backend not in {"bm25", "dense"} or self.top_k < 1:
-            raise ValueError("Backend deve ser bm25/dense; top_k deve ser positivo.")
+        if self.backend not in BACKENDS or self.top_k < 1:
+            raise ValueError("Backend deve ser bm25/dense/pgvector; top_k deve ser positivo.")
+        if self.database_url:
+            ensure_local_database(self.database_url)
+        elif self.backend == "pgvector":
+            raise ValueError("RAG_RETRIEVER=pgvector exige DATABASE_URL (PostgreSQL local).")
         if self.num_ctx < 2048:
             raise ValueError("num_ctx (OLLAMA_NUM_CTX) deve ser pelo menos 2048.")
         _validate_llm(self)
@@ -122,7 +137,9 @@ class Settings:
             ollama_url=os.getenv("OLLAMA_BASE_URL", cls.ollama_url),
             chat_model=os.getenv("OLLAMA_CHAT_MODEL", cls.chat_model),
             embed_model=os.getenv("OLLAMA_EMBED_MODEL", cls.embed_model),
-            backend=os.getenv("RAG_RETRIEVER", cls.backend),
+            # Spec 041: com DATABASE_URL o padrão é pgvector; RAG_RETRIEVER explícito vence.
+            backend=os.getenv("RAG_RETRIEVER")
+            or ("pgvector" if os.getenv("DATABASE_URL", "").strip() else cls.backend),
             top_k=int(os.getenv("RAG_TOP_K", cls.top_k)),
             dense_min_score=float(os.getenv("RAG_DENSE_MIN_SCORE", cls.dense_min_score)),
             judge_model=os.getenv("OLLAMA_JUDGE_MODEL", ""),
@@ -136,6 +153,8 @@ class Settings:
             online_experiment=os.getenv("MLFLOW_ONLINE_EXPERIMENT") or cls.online_experiment,
             online_eval=env_flag("RAG_ONLINE_EVAL", cls.online_eval),
             speech_pleonasm_llm=env_flag("SPEECH_PLEONASM_LLM", cls.speech_pleonasm_llm),
+            database_url=os.getenv("DATABASE_URL", "").strip(),
+            auth_jwt_secret=os.getenv("AUTH_JWT_SECRET", "").strip(),
             **{name: value for name in LLM_ENV if (value := _env_llm(name)) is not None},
             **_voice_from_env(),
         )
@@ -276,17 +295,50 @@ def env_flag(name: str, default: bool) -> bool:
     raise ValueError(f"{name} deve ser true ou false (recebido {value!r}).")
 
 
+_SERVICE_NAME = re.compile(r"[a-z0-9]([a-z0-9-]{0,62})")
+
+
+def allowed_hosts(env: str) -> set[str]:
+    """Nomes de serviço do Docker Compose liberados (spec 019): um rótulo DNS por item.
+
+    Item com ponto, IP, porta ou esquema é erro de configuração, nunca uma porta aberta.
+    """
+    names = {item.strip().lower() for item in os.getenv(env, "").split(",") if item.strip()}
+    for name in names:
+        if not _SERVICE_NAME.fullmatch(name) or name.isdigit():
+            raise ValueError(
+                f"{env}: {name!r} não é um nome de serviço do Docker Compose "
+                "(use só letras, números e hífen, sem ponto, IP, porta ou esquema)."
+            )
+    return names
+
+
 def ensure_local_tracking(uri: str) -> str:
-    """Aceita só o MLflow open source local (servidor em loopback, sqlite ou pasta)."""
+    """Aceita só o MLflow open source local (servidor em loopback, sqlite ou pasta).
+
+    Spec 019: no Docker Compose, também o serviço listado em MLFLOW_ALLOWED_HOSTS (ex.: mlflow).
+    """
     parsed = urlparse(uri)
-    local_server = parsed.scheme in {"http", "https"} and parsed.hostname in {
-        "127.0.0.1",
-        "localhost",
-        "::1",
-    }
+    local_server = parsed.scheme in {"http", "https"} and (
+        parsed.hostname in LOOPBACK or parsed.hostname in allowed_hosts("MLFLOW_ALLOWED_HOSTS")
+    )
     if local_server or parsed.scheme in {"sqlite", "file", ""}:
         return uri
     raise ValueError(
         f"MLFLOW_TRACKING_URI={uri!r} não é um MLflow local. Este projeto usa o MLflow "
         "open source: rode `rag-cognus mlflow-local` e use http://127.0.0.1:5001."
+    )
+
+
+def ensure_local_database(url: str) -> str:
+    """Spec 041 AC-3: só PostgreSQL em loopback; os dados do app não saem da máquina."""
+    parsed = urlparse(url)
+    if parsed.scheme in {"postgresql", "postgres", "postgresql+psycopg"} and (
+        parsed.hostname in LOOPBACK
+        or parsed.hostname in allowed_hosts("DATABASE_ALLOWED_HOSTS")  # spec 019: Compose
+    ):
+        return url
+    raise ValueError(
+        "DATABASE_URL deve ser um PostgreSQL local (ex.: "
+        "postgresql://cognus:<senha>@127.0.0.1:5432/cognus)."
     )

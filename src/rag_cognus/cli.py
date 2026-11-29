@@ -148,6 +148,68 @@ def mlflow_local_env(environ=None) -> tuple[dict[str, str], str]:
     return env, f"{notice}Juízes da UI: {judge} (base {base})"
 
 
+def redact_url(url: str) -> str:
+    """URL sem usuário/senha, para mostrar no terminal."""
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    if not parsed.password and not parsed.username:
+        return url
+    host = parsed.hostname or ""
+    port = f":{parsed.port}" if parsed.port else ""
+    return f"{parsed.scheme}://{host}{port}{parsed.path}"
+
+
+def mlflow_backend_store(explicit: str | None, folder: Path) -> str:
+    """Spec 041 AC-11: --backend-store-uri > MLFLOW_BACKEND_STORE_URI > sqlite da pasta."""
+    from rag_cognus.config import ensure_local_database
+
+    uri = (explicit or os.getenv("MLFLOW_BACKEND_STORE_URI", "")).strip()
+    if not uri:
+        return "sqlite:///" + str(folder / "mlflow.db")
+    if uri.startswith("sqlite:///"):
+        return uri
+    ensure_local_database(uri)  # só PostgreSQL em loopback; databricks:// e afins: erro
+    return uri
+
+
+def load_knowledge(snapshot: Path) -> list:
+    """Gold + catálogo fonético (se existir), o mesmo conjunto que a API indexa."""
+    from rag_cognus.gold import load_snapshot
+
+    documents = load_snapshot(snapshot)
+    phonetics = snapshot.parent / "phonetics.jsonl"
+    if phonetics.exists():
+        documents += load_snapshot(phonetics)
+    return documents
+
+
+def embed_gold(settings: Settings, snapshot: Path) -> dict:
+    """Spec 041 AC-8: embute só trechos novos/alterados; os que sumiram ficam inativos."""
+    from langchain_ollama import OllamaEmbeddings
+
+    from rag_cognus.vectors import PgVectorIndex
+
+    manifest = json.loads(snapshot.with_suffix(".manifest.json").read_text())
+    embedder = OllamaEmbeddings(model=settings.embed_model, base_url=settings.ollama_url)
+    index = PgVectorIndex(settings.database_url, embedder, settings.embed_model)
+    try:
+        return index.sync(
+            load_knowledge(snapshot),
+            snapshot_sha256=manifest.get("snapshot_sha256"),
+            deactivate_missing=True,
+        )
+    finally:
+        index.close()
+
+
+def print_compare(table: dict) -> None:
+    print(f"Atual {table['current']} × {table['against']} ({table['common']} casos em comum)")
+    print(f"{'métrica':<40} {'atual':>8} {'base':>8} {'delta':>8}")
+    for name, row in table["metrics"].items():
+        print(f"{name:<40} {row['current']:>8.3f} {row['against']:>8.3f} {row['delta']:>+8.3f}")
+
+
 def serve_api(host: str, port: int):
     import uvicorn
 
@@ -318,7 +380,29 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     server = sub.add_parser("mlflow-local", help="Abrir o MLflow open source local")
     server.add_argument("--port", type=int, default=5001)
+    # Spec 019: no Docker Compose o MLflow escuta 0.0.0.0 e aceita o Host "mlflow:5001".
+    server.add_argument("--host", default="127.0.0.1")
+    server.add_argument(
+        "--allowed-hosts", default=None, help="Lista do mlflow server (proteção de DNS rebinding)"
+    )
     server.add_argument("--data-dir", default=".cache/mlflow")
+    server.add_argument(
+        "--backend-store-uri",
+        help="Padrão: MLFLOW_BACKEND_STORE_URI do .env; vazio = sqlite em --data-dir",
+    )
+    copy = sub.add_parser(
+        "mlflow-copy-history", help="Copiar o histórico do MLflow em SQLite para o Postgres"
+    )
+    copy.add_argument("--source", action="append", help="mlflow.db de origem (repetível)")
+    copy.add_argument("--dry-run", action="store_true", help="Só mostrar o que seria copiado")
+    dbm = sub.add_parser("db-migrate", help="Copiar o SQLite do app para o PostgreSQL")
+    dbm.add_argument("--sqlite", default=".cache/app/cognus.db")
+    dbm.add_argument("--dry-run", action="store_true", help="Simular: nada é gravado")
+    dbm.add_argument("--update", action="store_true", help="Linha diferente: o SQLite vence")
+    dbm.add_argument(
+        "--owner", help="user_id que recebe os dados sem dono (depois do 1º cadastro, spec 042)"
+    )
+    sub.add_parser("embed-gold", help="Embeddings da Gold no pgvector (só o que mudou)")
     sub.add_parser("mlflow-check", help="Conferir o MLflow local e os experimentos")
     api = sub.add_parser("api", help="Subir a API do front web (FastAPI, OpenAPI em /docs)")
     api.add_argument("--host", default="127.0.0.1")
@@ -354,7 +438,7 @@ def main():
     ask = sub.add_parser("ask")
     ask.add_argument("query")
     ask.add_argument("--niche")
-    ask.add_argument("--backend", choices=["bm25", "dense"], default=None)
+    ask.add_argument("--backend", choices=["bm25", "dense", "pgvector"], default=None)
     ask.add_argument("--judge", action="store_true", help="Mostrar as notas do juiz")
     syn = sub.add_parser("synthesize", help="Agente de evidências: síntese de um tema")
     syn.add_argument("topic")
@@ -373,11 +457,25 @@ def main():
     ad.add_argument("--judge", action="store_true", help="Notas do juiz para a adaptação")
     ev = sub.add_parser("evaluate", help="Avaliar e registrar no MLflow local")
     ev.add_argument("--dataset", default="data/evaluation/questions.jsonl")
-    ev.add_argument("--backend", choices=["bm25", "dense"], default=None)
+    ev.add_argument("--backend", choices=["bm25", "dense", "pgvector"], default=None)
     ev.add_argument("--k", type=int, default=None)
     ev.add_argument("--generate", action="store_true", help="Gerar respostas com o LLM local")
     ev.add_argument("--judge", action="store_true", help="Notas de qualidade (requer --generate)")
     ev.add_argument("--limit", type=int)
+    ev.add_argument(
+        "--incremental",
+        action="store_true",
+        help="Só casos sem resultado para a configuração atual (spec 041; exige DATABASE_URL)",
+    )
+    cmp_ = sub.add_parser("eval-compare", help="Comparar configurações avaliadas (spec 041)")
+    cmp_.add_argument("--dataset", default="cognus-golden")
+    cmp_.add_argument("--current", help="Impressão digital atual (padrão: a mais recente)")
+    cmp_.add_argument("--against", help="Comparar com (padrão: a linha de base)")
+    cmp_.add_argument("--promote", action="store_true", help="Tornar a atual a linha de base")
+    cmp_.add_argument("--list", action="store_true", help="Listar as impressões digitais")
+    rev = sub.add_parser("eval-review", help="Revisar um caso online (gabarito humano)")
+    rev.add_argument("case_id")
+    rev.add_argument("--expectations", required=True, help='JSON, ex. {"expected_niche": "..."}')
     args = parser.parse_args()
 
     if args.command == "mlflow-local":
@@ -389,9 +487,14 @@ def main():
                 "Use --port com outra porta e ajuste MLFLOW_TRACKING_URI."
             )
         folder = Path(args.data_dir).resolve()
+        try:
+            backend_store = mlflow_backend_store(args.backend_store_uri, folder)
+        except ValueError as exc:
+            parser.error(f"MLFLOW_BACKEND_STORE_URI: {exc}")
         folder.mkdir(parents=True, exist_ok=True)
         env, judge_line = mlflow_local_env()
         print(f"MLflow open source em http://127.0.0.1:{args.port}")
+        print(f"Backend store: {redact_url(backend_store)}")
         print(judge_line)
         command = [
             sys.executable,
@@ -399,15 +502,17 @@ def main():
             "mlflow",
             "server",
             "--host",
-            "127.0.0.1",
+            args.host,
             "--port",
             str(args.port),
             "--backend-store-uri",
-            "sqlite:///" + str(folder / "mlflow.db"),
+            backend_store,
             "--serve-artifacts",
             "--artifacts-destination",
             str(folder / "artifacts"),
         ]
+        if args.allowed_hosts:
+            command += ["--allowed-hosts", args.allowed_hosts]
         raise SystemExit(subprocess.call(command, env=env))
 
     if args.command == "api":
@@ -448,6 +553,14 @@ def main():
         raise SystemExit(mlflow_check(check_settings))
 
     settings = Settings.from_env()
+    if args.command in DB_COMMANDS:
+        from rag_cognus.db import DatabaseUnavailable
+
+        try:
+            raise SystemExit(run_db_command(args, settings, parser))
+        except DatabaseUnavailable as exc:
+            print(exc)
+            raise SystemExit(1) from None
     if getattr(args, "backend", None):
         settings = replace(settings, backend=args.backend)
     if getattr(args, "k", None) is not None:
@@ -457,6 +570,8 @@ def main():
     if args.command == "sync-gold":
         docs = load_from_databricks(settings)
         print(json.dumps(save_snapshot(docs, args.snapshot, settings.gold_view), indent=2))
+        if settings.database_url:  # spec 041: re-embedding incremental no pgvector
+            print(json.dumps(embed_gold(settings, Path(args.snapshot)), ensure_ascii=False))
         return
 
     from rag_cognus.evaluation import configure_tracking, evaluate, load_cases
@@ -485,7 +600,8 @@ def main():
 
     if args.judge and not args.generate:
         parser.error("--judge avalia respostas; use junto com --generate")
-    cases = load_cases(args.dataset)
+    # Com --incremental o dataset pode ser um nome no Postgres; run_incremental carrega.
+    cases = [] if args.incremental else load_cases(args.dataset)
     if args.limit is not None:
         if args.limit < 1:
             parser.error("--limit deve ser positivo")
@@ -496,11 +612,114 @@ def main():
 
         pipeline = RagPipeline(retriever, settings)
     judge = make_judge(settings) if args.judge else None
+    if args.incremental:
+        raise SystemExit(run_incremental(args, settings, retriever, pipeline, judge, parser))
     summary = evaluate(cases, retriever, settings, pipeline, judge)
+    summary.pop("rows", None)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     print(f"\nVeja no MLflow: {settings.tracking_uri}")
     if summary["metrics"].get("error/mean"):
         raise SystemExit(1)
+
+
+DB_COMMANDS = {"db-migrate", "embed-gold", "eval-compare", "eval-review", "mlflow-copy-history"}
+
+
+def run_db_command(args, settings: Settings, parser) -> int:
+    """Comandos da spec 041 que precisam do PostgreSQL (DATABASE_URL)."""
+    if args.command == "mlflow-copy-history":
+        from rag_cognus.mlflow_history import copy_history, print_history_report
+
+        target = mlflow_backend_store(None, Path(".cache/mlflow").resolve())
+        if not target.startswith("postgresql"):
+            parser.error("Defina MLFLOW_BACKEND_STORE_URI (postgresql+psycopg://...) no .env.")
+        sources = [Path(p) for p in (args.source or [".cache/mlflow/mlflow.db", "mlflow.db"])]
+        report = copy_history(sources, target, dry_run=args.dry_run)
+        print_history_report(report)
+        return 0 if report["ok"] else 1
+    if not settings.database_url:
+        parser.error("Defina DATABASE_URL (PostgreSQL local) no .env; veja .env.example.")
+    if args.command == "db-migrate":
+        from rag_cognus.db_migrate import migrate_sqlite, print_report
+
+        try:
+            report = migrate_sqlite(
+                args.sqlite,
+                settings.database_url,
+                dry_run=args.dry_run,
+                update=args.update,
+                owner=args.owner,
+            )
+        except ValueError as exc:
+            print(exc)
+            return 1
+        print_report(report)
+        return 0 if report["ok"] else 1
+    if args.command == "embed-gold":
+        stats = embed_gold(settings, Path(args.snapshot))
+        print("Embeddings no pgvector: " + ", ".join(f"{k} {v}" for k, v in stats.items()))
+        return 0
+    from rag_cognus.evaluation import baseline_fingerprint, compare_fingerprints, promote_baseline
+    from rag_cognus.ml_store import MlStore
+
+    ml = MlStore(settings.database_url)
+    try:
+        if args.command == "eval-review":
+            case = ml.review_case(args.case_id, json.loads(args.expectations))
+            print(json.dumps(case, ensure_ascii=False, indent=2))
+            return 0
+        if args.list:
+            for row in ml.fingerprints(args.dataset):
+                print(f"{row['config_fingerprint']}  {row['cases']:>4} casos  {row['last']}")
+                print(f"  {json.dumps(row['config'], ensure_ascii=False)}")
+            return 0
+        current = args.current or ml.latest_fingerprint(args.dataset)
+        if not current:
+            print(f"Nenhum resultado em {args.dataset}: rode `evaluate --incremental` antes.")
+            return 1
+        against = args.against or baseline_fingerprint(settings)
+        if against and against != current:
+            print_compare(compare_fingerprints(ml, args.dataset, current, against))
+        else:
+            print("Sem linha de base diferente para comparar (use --against ou --promote).")
+        if args.promote:
+            promote_baseline(settings, current)
+            print(f"Linha de base agora é {current}.")
+        return 0
+    finally:
+        ml.close()
+
+
+def run_incremental(args, settings: Settings, retriever, pipeline, judge, parser) -> int:
+    """`evaluate --incremental`: arquivo .jsonl ou dataset do Postgres (ex. cognus-online-asks)."""
+    if not settings.database_url:
+        parser.error("--incremental guarda os resultados no PostgreSQL: defina DATABASE_URL.")
+    from rag_cognus.evaluation import evaluate_incremental, load_cases, publish_dataset
+    from rag_cognus.ml_store import MlStore, dataset_for_file
+
+    ml = MlStore(settings.database_url)
+    try:
+        path = Path(args.dataset)
+        if path.exists():
+            name, source = dataset_for_file(path)
+            cases = load_cases(path)
+            changed = ml.upsert_cases(name, source, cases)
+        else:
+            name = args.dataset
+            cases = changed = ml.cases(name)
+        if not cases:
+            print(f"Dataset {name} vazio.")
+            return 1
+        if args.limit is not None:
+            cases = cases[: args.limit]
+        experiment = settings.online_experiment if name == "cognus-online-asks" else None
+        publish_dataset(settings, name, changed, experiment or settings.experiment)
+        result = evaluate_incremental(cases, name, retriever, settings, ml, pipeline, judge)
+    finally:
+        ml.close()
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    print(f"\nVeja no MLflow: {settings.tracking_uri}")
+    return 0
 
 
 if __name__ == "__main__":

@@ -119,3 +119,45 @@ def test_trace_flow_is_conversa(monkeypatch):  # AC-5
     ).predict("oi")
     merged = {k: v for call in tags for k, v in (call.get("tags") or {}).items()}
     assert merged["flow"] == "conversa"
+
+
+# Spec 037 (validação real, 2026-11-29): frases ditas pelo usuário e transcritas pelo Whisper.
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Tudo bem com você?",
+        "Ei, Cognos!",
+        "Você consegue falar comigo, tipo, e aí, beleza? Como é que você tá?",
+        "Oi Cognus, tudo certo contigo?",
+        "Fala aí, mano, tá me escutando?",
+        "Olá, bom dia, como você está?",
+    ],
+)
+def test_spoken_greetings_are_small_talk(text):
+    assert small_talk.is_small_talk(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Como parar de falar né e tipo nas apresentações?",
+        "Oi, como eu melhoro minha voz para reuniões?",
+        "Tudo bem? Estou nervoso para a apresentação de amanhã",
+        "Você consegue me ajudar a falar mais devagar?",
+        "como falar melhor em público",
+    ],
+)
+def test_spoken_content_requests_still_go_to_rag(text):
+    assert not small_talk.is_small_talk(text)
+
+
+def test_whisper_spellings_of_the_app_name_are_fixed_before_the_model():  # validação real
+    seen = {}
+
+    def capture(prompt):
+        seen["text"] = prompt.to_string()
+        return AIMessage(json.dumps({"reply": "Oi!"}))
+
+    small_talk.reply(Settings(), RunnableLambda(capture), "Ei, Cognos!")
+    assert "Ei, Cognus!" in seen["text"] and "Cognos" not in seen["text"]
+    assert "nunca comente erros de grafia" in seen["text"]

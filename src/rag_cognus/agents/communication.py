@@ -13,6 +13,7 @@ import mlflow
 from langchain_core.output_parsers import JsonOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 
+from rag_cognus import trace_owner
 from rag_cognus.agents.schemas import AUDIENCES, CONTEXTS, AdaptationDraft, AudienceProfile
 from rag_cognus.config import Settings
 from rag_cognus.llm import llm_attributes, make_ollama, tag_llm_span, trace_tags
@@ -124,7 +125,7 @@ class CommunicationAgent:
             )
             tags = trace_tags(self.settings, "communication")
             tags |= {"agent": "communication", "audience": profile.audience}
-            mlflow.update_current_trace(tags=tags, request_preview=text)
+            mlflow.update_current_trace(tags=tags | trace_owner.tags(), request_preview=text)
             if session_id:  # spec 036 AC-3: a conversa da sessão no MLflow
                 mlflow.update_current_trace(session_id=session_id)
             result = self._run(text, profile, source_claims)

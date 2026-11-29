@@ -1,6 +1,6 @@
 # 019 — Docker Compose único para os serviços locais
 
-- **Status:** rascunho
+- **Status:** implementado (2026-11-29): postgres + mlflow + api no compose; Ollama no host
 - **Módulos:** `compose.yaml` (novo, raiz), `Dockerfile` (novo, raiz), `.dockerignore` (novo),
   `src/rag_cognus/config.py` (`ensure_local_tracking`), `src/rag_cognus/cli.py`
   (`mlflow-local --host/--allowed-hosts`), `infra/alloy/config.alloy` (targets por variável)
@@ -298,3 +298,29 @@ Os targets passam a vir de variável com padrão:
   Grafana bloquearia o `up` de quem não usa Grafana Cloud).
 - Aprovar o desenho de `MLFLOW_ALLOWED_HOSTS` com o engenheiro de IA.
 - Abrir a tarefa do `frontend_UI` (Dockerfile + `output: "standalone"`).
+
+
+## Escopo aprovado em 2026-11-29 (substitui a lista de serviços acima)
+Um `compose.yaml` na raiz com **postgres + mlflow + api**: `docker compose up -d` sobe tudo e
+`docker compose down` derruba tudo (os volumes ficam). Ollama fica fora, no host
+(`host.docker.internal:11434`), por pedido do usuário e pela GPU do Mac. Fora deste passo:
+Streamlit, `../frontend_UI`, `mlflow-exporter` e Alloy/Grafana. O README é reescrito com o
+passo a passo para rodar o backend.
+- A API publica `8001` em todas as interfaces (o celular acessa pela rede Wi-Fi); MLflow
+  (`127.0.0.1:5001`) e Postgres (`127.0.0.1:5432`) só no loopback.
+- Dentro da rede do Compose: `DATABASE_URL` → `postgres:5432`, `MLFLOW_TRACKING_URI` →
+  `http://mlflow:5001`, liberados por listas explícitas `DATABASE_ALLOWED_HOSTS` e
+  `MLFLOW_ALLOWED_HOSTS` (um rótulo DNS por item, sem ponto, IP, porta ou esquema).
+- `.cache/` do repositório montado em `/app/.cache` (Gold, catálogo fonético, áudios, voz Piper,
+  artefatos do MLflow); cache do Whisper (Hugging Face) em volume próprio.
+
+## Critérios de aceite (escopo de 2026-11-29)
+- **AC-A:** `ensure_local_tracking` e `ensure_local_database` aceitam hosts de
+  `MLFLOW_ALLOWED_HOSTS`/`DATABASE_ALLOWED_HOSTS`; item com ponto, IP, porta ou esquema → erro em
+  português; `databricks://` segue recusado.
+- **AC-B:** `rag-cognus mlflow-local` aceita `--host` (padrão 127.0.0.1) e `--allowed-hosts`.
+- **AC-C:** o `compose.yaml` tem os serviços `postgres`, `mlflow` e `api` (sem Ollama); só a API
+  publica fora do loopback; a API espera o Postgres saudável; `.env`, `.venv` e `.cache` ficam
+  fora da imagem.
+- **AC-D (manual):** `docker compose up -d` → `/v1/health` responde com Postgres, pgvector e Ollama;
+  uma pergunta real no `/v1/ask`; `docker compose down` encerra tudo.

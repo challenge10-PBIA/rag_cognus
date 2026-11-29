@@ -20,16 +20,28 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
-from rag_cognus import coach, exercises, feedback, mascot, progress, scenarios, speech, voice
+from rag_cognus import (
+    coach,
+    exercises,
+    feedback,
+    gamification,
+    mascot,
+    progress,
+    scenarios,
+    speech,
+    voice,
+)
 from rag_cognus.agents.communication import CommunicationAgent
 from rag_cognus.agents.evidence import EvidenceAgent
 from rag_cognus.agents.pipeline import EvidenceToAudience
 from rag_cognus.agents.schemas import AUDIENCES, CONTEXTS, AudienceProfile
 from rag_cognus.api import metrics as api_metrics
 from rag_cognus.api import schemas as s
-from rag_cognus.api.store import Store
+from rag_cognus.api.auth_routes import CURRENT_USER, UserStore, add_auth
+from rag_cognus.api.store import Store, open_store
 from rag_cognus.config import Settings
 from rag_cognus.llm import trace_tags
+from rag_cognus.privacy_purge import trace_user_tags
 from rag_cognus.speech_analysis import PILLAR_NAMES, analyze_words, energy_contour
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -177,7 +189,8 @@ class Services:
         self.phonetics_snapshot = Path(
             phonetics_snapshot or self.snapshot.parent / "phonetics.jsonl"
         )
-        self.store = Store(data_dir or ROOT / ".cache/app")
+        # Spec 041: DATABASE_URL preenchido = Postgres; vazio = SQLite (testes, padrão).
+        self.store = open_store(settings, data_dir or ROOT / ".cache/app")
         self._lock = threading.Lock()
         self._retriever = None
         self._transcriber = None
@@ -249,6 +262,35 @@ class Services:
         """LLM das explicações do mascote (spec 013). None = ChatOllama padrão."""
         return None
 
+    # ---------- LGPD (spec 043): ganchos de purga fora do banco do app ----------
+    def purge_ml(self, user_id: str) -> dict:
+        """Spec 043 AC-4: perguntas no Postgres (ml.*) e traces/registros/runs no MLflow.
+
+        Sem Postgres (modo de desenvolvimento) não há ml.* nem fila: nada a purgar aqui.
+        """
+        if not self.settings.database_url:
+            return {}
+        from rag_cognus.privacy_purge import purge_user
+
+        claim = self.store.legacy_claim() if self.store.is_legacy_owner(user_id) else None
+        return purge_user(
+            self.settings,
+            user_id,
+            legacy_before=(claim or {}).get("claimed_at"),  # traces antigos sem dono
+            folder=self.store.folder,
+        )
+
+    def purge_legacy(self, user_id: str) -> dict:
+        """Spec 043 AC-5: base antiga (SQLite, backups, WAVs soltos) se ele a herdou."""
+        if not self.store.is_legacy_owner(user_id):
+            return {}
+        from rag_cognus.privacy_purge import purge_legacy
+
+        live_sqlite = not self.settings.database_url  # no SQLite o cognus.db é o banco vivo
+        return purge_legacy(
+            self.store.folder, live_sqlite=live_sqlite, store=None if live_sqlite else self.store
+        )
+
     def small_talk_chat(self):
         """LLM da conversa casual (spec 037). None = ChatOllama padrão (papel rápido)."""
         return None
@@ -292,9 +334,22 @@ class Services:
             # Checagem de saúde em cache (30 s): tenta de novo a cada avaliação (AC-D5).
             if not cli.mlflow_available(settings.tracking_uri):
                 raise RuntimeError("MLflow local indisponível.")
-            evaluation.log_online_evaluation(settings, payload)
+            return evaluation.log_online_evaluation(settings, payload)  # run_id
 
         return log
+
+    def ml_recorder(self):
+        """Spec 041: grava o ask julgado em ml.ask_log + dataset incremental; None sem Postgres."""
+        if not self.settings.database_url:
+            return None
+        settings = self.settings
+
+        def record(**kwargs) -> None:
+            from rag_cognus import ml_store
+
+            ml_store.record_online_ask(settings, **kwargs)
+
+        return record
 
 
 def _now() -> str:
@@ -369,7 +424,11 @@ def _sources(services: Services, query: str, k: int = 2) -> list[dict]:
     except GoldUnavailable:
         return []
     return [
-        {"chunk_id": d.id, "title": d.metadata.get("title"), "url": d.metadata.get("source_url")}
+        {
+            "chunk_id": d.id,
+            "title": feedback.clean_title(d.metadata.get("title")),  # spec 039 AC-3
+            "url": d.metadata.get("source_url"),
+        }
         for d in docs
     ]
 
@@ -435,12 +494,14 @@ def analyze_session(
     recommendations = [
         {
             "kind": "strength",
+            "pillar": best,
             "title": "Ponto Forte",
             "text": _strength(best, pillars[best]),
             "sources": [],
         },
         {
             "kind": "next_step",
+            "pillar": worst,  # spec 039: a história 3 sabe qual pilar treinar
             "title": "Dica para a próxima sessão",
             "text": _next_step(worst, pillars[worst], analysis["occurrences"]),
             "sources": _sources(services, progress.CHALLENGES[worst]["query"]),
@@ -496,8 +557,16 @@ def _record(result: dict) -> dict:
             "anxiety_before",
             "anxiety_after",
             "mode",
+            "session_id",
         )
-    } | {"pillars": {n: p["score"] for n, p in result["pillars"].items()}}
+    } | {
+        "pillars": {n: p["score"] for n, p in result["pillars"].items()},
+        "words": len(result.get("transcript") or []),  # spec 038: fala curta não pontua
+    }
+
+
+def _reward(store: Store, session_id: str) -> dict | None:
+    return gamification.reward_for(store.records(), session_id, list(MODES))
 
 
 def _badge(result: dict) -> dict | None:
@@ -514,8 +583,14 @@ def _badge(result: dict) -> dict | None:
     }
 
 
+def _focus(result: dict) -> str | None:
+    """Pilar de menor nota da sessão (o mesmo do `next_step`, spec 040 AC-3)."""
+    pillars = result.get("pillars") or {}
+    return min(pillars, key=lambda n: pillars[n]["score"]) if pillars else None
+
+
 def _summary(result: dict) -> dict:
-    return {"scenario": _badge(result)} | {
+    return {"scenario": _badge(result), "focus_pillar": _focus(result)} | {
         k: result[k]
         for k in (
             "session_id",
@@ -552,10 +627,18 @@ def _scenario_metadata(settings: Settings) -> dict:
 
 
 def run_scenario_evaluation(
-    services: Services, session_id: str, mode: str, briefing: dict, objection: str | None
+    services: Services,
+    session_id: str,
+    mode: str,
+    briefing: dict,
+    objection: str | None,
+    store=None,
 ) -> None:
-    """Avaliador do cenário em segundo plano (spec 034 AC-4/AC-5/AC-8). Nunca levanta."""
-    store, settings = services.store, services.settings
+    """Avaliador do cenário em segundo plano (spec 034 AC-4/AC-5/AC-8). Nunca levanta.
+
+    `store` é o do dono da sessão (spec 042); a thread não vê o usuário da requisição.
+    """
+    store, settings = store or services.store, services.settings
     result = store.session(session_id) or {}
     words = result.get("transcript") or []
     text = " ".join(w["word"].strip() for w in words)
@@ -565,7 +648,9 @@ def run_scenario_evaluation(
         with mlflow.start_span(name=f"scenario_{mode}", span_type="CHAIN") as span:
             preview = getattr(scenario, "request_preview", None)
             mlflow.update_current_trace(
-                tags=trace_tags(settings, "scenario") | {"scenario": mode},
+                tags=trace_tags(settings, "scenario")
+                | {"scenario": mode}
+                | trace_user_tags(store.user_id),  # spec 043: thread sem a requisição
                 metadata=_scenario_metadata(settings),
                 # Spec 036 AC-3: a objeção entra na conversa do pitch original.
                 session_id=briefing.get("objecao_de") or session_id,
@@ -594,6 +679,12 @@ def run_scenario_evaluation(
         session_id,
         {"mode_result": output, "mode_result_status": "ready", "mode_result_error": None},
     )
+    # Spec 038 AC-3: o bônus do pitch entra quando o veredito chega.
+    if output.get("kind") == "pitch_venda":
+        store.update_record(session_id, {"pitch": output["verdict"]})
+    elif output.get("kind") == "pitch_objecao":
+        store.update_record(session_id, {"objection_addressed": bool(output["addressed"])})
+    store.update_session(session_id, {"reward": _reward(store, session_id)})
 
 
 def _mlflow_health(uri: str) -> bool | None:
@@ -622,15 +713,17 @@ def run_online_evaluation(
     latency: float,
     trace_id: str | None,
     registry: api_metrics.Registry | None = None,
+    store=None,
 ) -> None:
     """Juiz + métricas + MLflow em segundo plano (spec 004). Nunca levanta exceção.
 
     Com `registry`, publica as notas no /metrics (spec 016 AC-13); falha aí não derruba nada.
+    `store` é o do dono do ask (spec 042).
     """
     from rag_cognus.evaluation import online_run_payload, score_online
     from rag_cognus.judges import make_judge
 
-    settings, store = services.settings, services.store
+    settings, store = services.settings, store or services.store
     try:
         judge = make_judge(settings, services.judge_chat())
         scored = score_online(
@@ -641,8 +734,9 @@ def run_online_evaluation(
         store.finish_evaluation(ask_id, _now(), "error", error=_judge_error(exc))
         return
     _record_online(registry, "ok", scored["metrics"])
+    run_id = None
     try:
-        services.evaluation_logger()(
+        run_id = services.evaluation_logger()(
             online_run_payload(settings, ask_id, output, scored, niche, trace_id)
         )
         logged = True
@@ -656,6 +750,22 @@ def run_online_evaluation(
         judges=scored["judges"],
         mlflow_logged=logged,
     )
+    recorder = services.ml_recorder()
+    if recorder is not None:  # spec 041 AC-12: ask julgado → Postgres + dataset do MLflow
+        try:
+            recorder(
+                ask_id=ask_id,
+                created_at=_now(),
+                query=query,
+                niche=niche,
+                output=output,
+                scored=scored,
+                trace_id=trace_id,
+                run_id=run_id if isinstance(run_id, str) else None,
+                user_id=store.user_id,
+            )
+        except Exception as exc:  # Postgres fora do ar não derruba o ask
+            logging.getLogger(__name__).warning("ml.ask_log falhou: %s", type(exc).__name__)
 
 
 def _record_online(registry, outcome: str, scores: dict | None = None) -> None:
@@ -677,6 +787,8 @@ def create_app(services: Services | None = None) -> FastAPI:
         version="0.2.0",
         description="Treino de fala: sessões, progresso, RAG e agentes (local).",
     )
+    # Spec 042: sem AUTH_JWT_SECRET válido a API não sobe. Antes do CORS: o 401 leva os headers.
+    add_auth(app, services)
     origins = os.getenv(
         "API_CORS_ORIGINS",
         "http://localhost:3000,http://127.0.0.1:3000,http://localhost:8001,http://127.0.0.1:8001",
@@ -690,9 +802,15 @@ def create_app(services: Services | None = None) -> FastAPI:
     )
     registry = api_metrics.create_registry()  # um por app (spec 016 AC-11)
     app.add_middleware(api_metrics.MetricsMiddleware, registry=registry)
-    store = services.store
+    store = UserStore(services.store)  # spec 042: sempre o usuário do token
     app.state.services = services
     app.state.metrics = registry
+    if services.settings.database_url:  # spec 043 AC-4: refaz purgas do MLflow da fila
+        from rag_cognus.privacy_purge import retry_purge_queue
+
+        services.evaluation_runner().submit(
+            retry_purge_queue, services.settings, folder=services.store.folder
+        )
 
     @app.get("/metrics", include_in_schema=False)
     def prometheus_metrics():
@@ -763,12 +881,22 @@ def create_app(services: Services | None = None) -> FastAPI:
     @app.put("/v1/profile", response_model=s.Profile)
     def put_profile(body: s.ProfileIn):
         chosen = body.mascot.model_dump() if body.mascot else None
+        locked = mascot.locked_item(chosen, current_level()) if chosen else None
+        if locked:  # spec 038 AC-5
+            raise HTTPException(422, f"Desbloqueie no nível {locked[2]}.")
         store.save_profile(body.name, body.daily_goal_minutes, chosen)
         return current_profile()
 
+    def current_level() -> int:
+        return gamification.level_for(gamification.total_xp(store.records()))["number"]
+
     @app.get("/v1/profile/mascot/options", response_model=s.MascotOptions)
     def mascot_options():
-        return mascot.options()
+        return mascot.options(level=current_level())  # spec 038 AC-5
+
+    @app.get("/v1/gamification", response_model=s.Gamification)
+    def get_gamification():
+        return gamification.summary(store.records(), date.today(), list(MODES))
 
     @app.post("/v1/sessions", response_model=s.SessionResult, status_code=201)
     def create_session(
@@ -823,9 +951,17 @@ def create_app(services: Services | None = None) -> FastAPI:
             "mode_result_error": None,
         }
         store.save_session(result, _record(result), wav)
+        result["reward"] = _reward(store, result["session_id"])  # spec 038
+        store.update_session(result["session_id"], {"reward": result["reward"]})
         if brief is not None:
             services.evaluation_runner().submit(
-                run_scenario_evaluation, services, result["session_id"], mode, brief, objection
+                run_scenario_evaluation,
+                services,
+                result["session_id"],
+                mode,
+                brief,
+                objection,
+                store=store.current(),
             )
         return result
 
@@ -896,7 +1032,11 @@ def create_app(services: Services | None = None) -> FastAPI:
             | {"sources": _sources(services, g["query"])}
             for g in progress.guidance(records)
         ]
+        modes = [
+            m | {"label": MODES.get(m["mode"], {}).get("label", m["mode"])} for m in data["modes"]
+        ]
         return data | {
+            "modes": modes,
             "streak_days": progress.streak(records, today),
             "achievements": progress.achievements(records, today),
             "guidance": guidance,
@@ -968,6 +1108,7 @@ def create_app(services: Services | None = None) -> FastAPI:
                 latency,
                 trace_id,
                 registry,
+                store=store.current(),
             )
         return result | {
             "trace_id": trace_id,
@@ -1126,7 +1267,8 @@ def create_app(services: Services | None = None) -> FastAPI:
     # ---------- consentimento (spec 014 AC-7a) ----------
     # Hoje a escolha só é guardada; nada liga ou desliga registros por ela ainda.
     def privacy() -> dict:
-        saved = store.state("privacy", {})
+        # Sem token (texto público, spec 042): só a versão da política, sem escolha de ninguém.
+        saved = store.state("privacy", {}) if CURRENT_USER.get() else {}
         return {
             "tracking_allowed": saved.get("tracking_allowed"),
             "decided_at": saved.get("decided_at"),

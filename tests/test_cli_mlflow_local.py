@@ -135,3 +135,51 @@ def test_mlflow_local_respects_openai_base_url(monkeypatch, capsys, run_local): 
     assert "OPENAI_API_BASE" not in env
     assert env["OPENAI_BASE_URL"] == "http://outro-host:9999/v1"
     assert "http://outro-host:9999/v1" in capsys.readouterr().out
+
+
+# ---------- spec 041 AC-11: backend store no Postgres ----------
+def test_mlflow_local_uses_postgres_backend_store(monkeypatch, capsys, run_local):  # 041 AC-11
+    uri = "postgresql+psycopg://cognus:segredo@127.0.0.1:5432/mlflow"
+    monkeypatch.setenv("MLFLOW_BACKEND_STORE_URI", uri)
+    command, _ = run_local()
+    assert command[command.index("--backend-store-uri") + 1] == uri
+    assert command[command.index("--artifacts-destination") + 1] == str(
+        run_local.data_dir / "artifacts"
+    )
+    out = capsys.readouterr().out
+    assert "segredo" not in out and "127.0.0.1:5432/mlflow" in out
+
+
+def test_mlflow_local_default_backend_is_sqlite(monkeypatch, run_local):  # 041 AC-11
+    monkeypatch.setenv("MLFLOW_BACKEND_STORE_URI", "")
+    command, _ = run_local()
+    expected = "sqlite:///" + str(run_local.data_dir / "mlflow.db")
+    assert command[command.index("--backend-store-uri") + 1] == expected
+
+
+@pytest.mark.parametrize(
+    "uri",
+    ["databricks://perfil", "postgresql+psycopg://cognus:x@db.example.com:5432/mlflow"],
+)
+def test_mlflow_local_rejects_remote_backend(monkeypatch, uri):  # 041 AC-11
+    monkeypatch.setattr(cli, "load_dotenv", lambda: None)
+    monkeypatch.setattr(cli, "port_in_use", lambda port: False)
+    monkeypatch.setenv("MLFLOW_BACKEND_STORE_URI", uri)
+    monkeypatch.setattr(sys, "argv", ["rag-cognus", "mlflow-local"])
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main()
+    assert exit_info.value.code == 2
+
+
+def test_mlflow_local_host_defaults_to_loopback(run_local):  # spec 019 AC-B
+    command, _ = run_local()
+    assert command[command.index("--host") + 1] == "127.0.0.1"
+    assert "--allowed-hosts" not in command
+
+
+def test_mlflow_local_host_and_allowed_hosts_for_compose(monkeypatch, run_local):  # 019 AC-B
+    allowed = "mlflow,mlflow:5001,localhost,localhost:5001,127.0.0.1,127.0.0.1:5001"
+    monkeypatch.setattr(sys, "argv", sys.argv + ["--host", "0.0.0.0", "--allowed-hosts", allowed])
+    command, _ = run_local()
+    assert command[command.index("--host") + 1] == "0.0.0.0"
+    assert command[command.index("--allowed-hosts") + 1] == allowed

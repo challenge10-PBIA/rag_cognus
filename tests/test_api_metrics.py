@@ -6,7 +6,8 @@ import time
 from dataclasses import replace
 
 import pytest
-from fastapi.testclient import TestClient
+from _auth_client import TestClient
+from fastapi.testclient import TestClient as RawClient  # sem login: não conta o cadastro
 from langchain_core.runnables import RunnableLambda
 from test_api import FakeServices, boom
 
@@ -136,8 +137,8 @@ def test_metrics_without_external_services(tmp_path):  # AC-10
 
 
 def test_registry_per_app(tmp_path, documents):  # AC-11
-    first = TestClient(create_app(FakeServices(tmp_path, documents)))
-    second = TestClient(create_app(FakeServices(tmp_path, documents)))
+    first = RawClient(create_app(FakeServices(tmp_path, documents)))
+    second = RawClient(create_app(FakeServices(tmp_path, documents)))
     first.get("/v1/profile")
     assert "rag_cognus_http_requests_total{" in scrape(first)
     assert "rag_cognus_http_requests_total{" not in scrape(second)
@@ -210,7 +211,8 @@ def test_metrics_failure_does_not_break_evaluation(client, monkeypatch):  # AC-1
     assert evaluation["status"] == "done" and evaluation["metrics"]["accuracy"] == 3
 
 
-def test_unknown_method_becomes_other(client):  # AC-14
+def test_unknown_method_becomes_other(tmp_path, documents):  # AC-14
+    client = RawClient(create_app(FakeServices(tmp_path, documents)))
     client.request("PROPFIND", "/v1/profile")
     client.request("XYZ-ABC", "/nao-existe")
     client.request("DELETE", "/v1/profile")

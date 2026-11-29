@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from collections import Counter
 from collections.abc import Callable
+from urllib.parse import unquote
 
 from rag_cognus.exercises import exercises_for
 from rag_cognus.progress import CHALLENGES
@@ -130,9 +132,18 @@ def _title_text(target: dict) -> tuple[str, str]:
     return title, f"Apareceu {target['count']} {vezes}. {PILLAR_TEXTS['fillers']}"
 
 
+# Spec 039: consultas das sub-dicas focadas no problema (as dos desafios focam no aquecimento).
+GUIDED_QUERIES = {
+    "pace": "velocidade ritmo da fala falar devagar acelerado pausas respiração",
+    "pauses": "pausas estratégicas ênfase silêncio ritmo do discurso",
+    "fillers": "vícios de linguagem muletas pausas preenchidas silêncio substituir",
+    "clarity": "clareza frases curtas objetiva linguagem simples estrutura da mensagem",
+    "diction": DICTION_QUERY,
+}
+
+
 def _query(target: dict) -> str:
-    pillar = target["pillar"]
-    query = DICTION_QUERY if pillar == "diction" else CHALLENGES[pillar]["query"]
+    query = GUIDED_QUERIES.get(target["pillar"]) or CHALLENGES[target["pillar"]]["query"]
     return f"{query} {target['term']}" if target["kind"] == "occurrence" else query
 
 
@@ -140,25 +151,107 @@ def _chunk_id(doc) -> str:
     return str(getattr(doc, "id", None) or doc.metadata["chunk_id"])
 
 
+def clean_title(title: str | None) -> str | None:
+    """Título legível (spec 039 AC-3): decodifica %20/%C3%B3 e tira a extensão do arquivo."""
+    if not title:
+        return title
+    text = re.sub(r"\.(pdf|docx?|html?)$", "", unquote(title), flags=re.IGNORECASE)
+    return " ".join(text.split())
+
+
 def _source(doc) -> dict:
     meta = doc.metadata or {}
     return {
         "chunk_id": _chunk_id(doc),
-        "title": meta.get("title"),
+        "title": clean_title(meta.get("title")),
         "url": meta.get("source_url") or meta.get("url"),
     }
 
 
-def _first_sentence(text: str) -> str:
-    sentence = _SENTENCE_END.split(text.strip(), maxsplit=1)[0].strip()
-    return sentence[:SUB_TEXT_MAX].rstrip()
+# Spec 039: a sub-dica é a frase do trecho mais ligada ao foco, inteira e legível, ou nada.
+SENTENCE_MIN, SENTENCE_MAX = 25, 220
+_INDEX_LINE = re.compile(r"\.{4,}|…{2,}|^(refer[êe]ncias|sum[áa]rio|[íi]ndice)\b", re.IGNORECASE)
 
 
-def _deterministic_subs(docs: list) -> list[dict]:
-    subs = []
+def _stems(text: str) -> set[str]:
+    plain = unicodedata.normalize("NFKD", text.lower())
+    plain = "".join(c for c in plain if not unicodedata.combining(c))
+    return {w[:5] for w in re.findall(r"[a-z]{4,}", plain)}
+
+
+MIN_FOCUS_HITS = 2  # uma palavra em comum só ("linguagem") puxava "linguagem corporal"
+_BULLET = re.compile(r"^[\s•●▪◦✓✔\-–*]+")
+_CITATION = re.compile(r"^\([^()]{2,60}\b(19|20)\d{2}\)\s*")  # "(Meira, 2002) A fluência..."
+_ITEM_BREAK = re.compile(r"\s[•●▪◦✓✔]\s")  # itens de lista colados viram frases separadas
+_ADVICE = (
+    "evite",
+    "faça",
+    "faca",
+    "use",
+    "utilize",
+    "troque",
+    "substitua",
+    "respire",
+    "fale",
+    "pratique",
+    "reduza",
+    "mantenha",
+    "prefira",
+    "comece",
+    "treine",
+    "organize",
+    "busque",
+)
+# Spec 039 / skill rag-manias-de-fala: vícios de linguagem não são tratados como gagueira.
+_CLINICAL = ("gagueira", "clinic", "diagnost", "patolog")
+
+
+def _readable(sentence: str) -> bool:
+    letters = [c for c in sentence if c.isalpha()]
+    upper = sum(c.isupper() for c in letters)
+    return (
+        SENTENCE_MIN <= len(sentence) <= SENTENCE_MAX
+        and not _INDEX_LINE.search(sentence)
+        and "http" not in sentence
+        and not sentence.endswith("?")  # pergunta de checklist não é dica
+        and len(letters) >= 0.6 * len(sentence)
+        and upper <= 0.5 * len(letters)  # TÍTULO EM CAIXA ALTA não é dica
+    )
+
+
+def _plain(text: str) -> str:
+    text = unicodedata.normalize("NFKD", text.lower())
+    return "".join(c for c in text if not unicodedata.combining(c))
+
+
+def _best_sentence(text: str, focus: set[str], pillar: str | None = None) -> str | None:
+    """Frase legível mais ligada ao foco (≥ 2 termos), preferindo conselho prático (AC-1/AC-2)."""
+    best, best_score = None, 0
+    flat = _ITEM_BREAK.sub(". ", " ".join(text.split()))
+    for sentence in _SENTENCE_END.split(flat):
+        sentence = _CITATION.sub("", _BULLET.sub("", sentence)).strip()
+        sentence = re.sub(r"[.;:,]+\.$", ".", sentence)  # "clara.." / "coerente;." → "."
+        if not _readable(sentence) or not sentence[0].isupper():  # começo cortado do trecho
+            continue
+        plain = _plain(sentence)
+        if pillar == "fillers" and any(word in plain for word in _CLINICAL):
+            continue
+        hits = len(_stems(sentence) & focus)
+        if hits < MIN_FOCUS_HITS:
+            continue
+        score = hits * 2 + (1 if plain.split(" ", 1)[0] in _ADVICE else 0)
+        if score > best_score:
+            best, best_score = sentence, score
+    return best
+
+
+def _deterministic_subs(docs: list, query: str = "", pillar: str | None = None) -> list[dict]:
+    focus = _stems(query)
+    subs, seen = [], set()
     for doc in docs[:MAX_SUBS]:
-        sentence = _first_sentence(doc.page_content)
-        if sentence:
+        sentence = _best_sentence(doc.page_content, focus, pillar)
+        if sentence and _plain(sentence) not in seen:  # sem a mesma dica duas vezes
+            seen.add(_plain(sentence))
             subs.append({"text": sentence, "source": _source(doc), "excerpt": sentence})
     return subs
 
@@ -250,7 +343,7 @@ def build_guided(
             picked = [known[i] for i in dict.fromkeys(chosen) if i in known]
             exercises = picked or exercises
         if not subs:
-            subs = _deterministic_subs(docs)
+            subs = _deterministic_subs(docs, _query(target), target["pillar"])
         used_exercises.update(e["id"] for e in exercises)
         rid = f"{pillar}-{_slug(target['term'])}" if target["term"] else pillar
         recommendations.append(

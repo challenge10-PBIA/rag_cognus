@@ -15,6 +15,7 @@ from langchain_core.output_parsers import JsonOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 from mlflow.entities import Document as TraceDocument
 
+from rag_cognus import trace_owner
 from rag_cognus.agents.schemas import SubQuestions, SynthesisDraft
 from rag_cognus.config import Settings
 from rag_cognus.llm import llm_attributes, make_ollama, tag_llm_span, trace_tags
@@ -179,7 +180,7 @@ class EvidenceAgent:
         with mlflow.start_span(name="evidence_agent", span_type="AGENT") as span:
             span.set_inputs({"topic": topic, "niche": niche})
             tags = trace_tags(self.settings, "evidence") | {"agent": "evidence"}
-            mlflow.update_current_trace(tags=tags, request_preview=topic)
+            mlflow.update_current_trace(tags=tags | trace_owner.tags(), request_preview=topic)
             result = self._run(topic, niche)
             synthesis = result["synthesis"]
             response = synthesis_text(synthesis)
