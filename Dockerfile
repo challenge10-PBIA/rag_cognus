@@ -6,7 +6,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.13.1 /uv /uvx /bin/
 
 # libgomp1: ctranslate2/onnxruntime (Whisper e voz Piper). curl: healthcheck.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libgomp1 curl \
+    && apt-get install -y --no-install-recommends libgomp1 curl tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 ENV UV_LINK_MODE=copy \

@@ -43,7 +43,7 @@ def _item(item_id: str, label: str, xp: int) -> dict:
     return {"id": item_id, "label": label, "xp": xp}
 
 
-def _session_xp(record: dict, earlier: list[dict]) -> dict:
+def _session_xp(record: dict, earlier: list[dict], unfrozen=()) -> dict:
     day = _day(record)
     same_day = [r for r in earlier if _day(r) == day]
     words = record.get("words")
@@ -59,7 +59,7 @@ def _session_xp(record: dict, earlier: list[dict]) -> dict:
     ]
     if not same_day:
         items.append(_item("primeira_do_dia", "Primeira sessão do dia", 10))
-    streak = progress.streak([*earlier, record], day)
+    streak = progress.streak([*earlier, record], day, unfrozen)  # spec 044 D8
     if streak >= 2:
         items.append(_item("sequencia", f"Sequência de {streak} dias", min(2 * streak, 20)))
     challenge = record.get("challenge_id")
@@ -77,14 +77,14 @@ def _session_xp(record: dict, earlier: list[dict]) -> dict:
     }
 
 
-def ledger(records: list[dict]) -> list[dict]:
-    """XP de cada sessão, em ordem cronológica."""
+def ledger(records: list[dict], unfrozen=()) -> list[dict]:
+    """XP de cada sessão, em ordem cronológica (dias descongelados contam na sequência)."""
     ordered = _ordered(records)
-    return [_session_xp(r, ordered[:i]) for i, r in enumerate(ordered)]
+    return [_session_xp(r, ordered[:i], unfrozen) for i, r in enumerate(ordered)]
 
 
-def total_xp(records: list[dict]) -> int:
-    return sum(x["xp"] for x in ledger(records))
+def total_xp(records: list[dict], unfrozen=()) -> int:
+    return sum(x["xp"] for x in ledger(records, unfrozen))
 
 
 def level_for(xp: int) -> dict:
@@ -150,7 +150,9 @@ def badges(records: list[dict], modes: list[str]) -> list[dict]:
     ]
 
 
-def items(level: int) -> list[dict]:
+def items(level: int, opened=None) -> list[dict]:
+    """Itens do mascote; os da Chama da Voz (spec 044) liberam ao abrir o baú do marco."""
+    opened = set(opened or ())
     return [
         {
             "slot": o["slot"],
@@ -158,27 +160,29 @@ def items(level: int) -> list[dict]:
             "label": o["label"],
             "hex": o["hex"],
             "unlock_level": o["unlock_level"],
-            "unlocked": level >= o["unlock_level"],
+            "unlock_streak": o.get("unlock_streak"),
+            "unlocked": level >= o["unlock_level"]
+            and (not o.get("unlock_streak") or o["unlock_streak"] in opened),
         }
         for o in mascot.unlockables()
     ]
 
 
-def reward_for(records: list[dict], session_id: str, modes: list[str]) -> dict | None:
+def reward_for(records: list[dict], session_id: str, modes: list[str], unfrozen=()) -> dict | None:
     """Recompensa da sessão `session_id`, considerando só as sessões até ela."""
     ordered = _ordered(records)
     position = next((i for i, r in enumerate(ordered) if r.get("session_id") == session_id), None)
     if position is None:
         return None
     upto, before = ordered[: position + 1], ordered[:position]
-    gained = ledger(upto)[-1]
-    total = total_xp(upto)
+    gained = ledger(upto, unfrozen)[-1]
+    total = total_xp(upto, unfrozen)
     level, previous = level_for(total), level_for(total - gained["xp"])
     had = {b["id"] for b in badges(before, modes) if b["unlocked"]}
     unlocked_items = [
         i
         for i in items(level["number"])
-        if previous["number"] < i["unlock_level"] <= level["number"]
+        if not i["unlock_streak"] and previous["number"] < i["unlock_level"] <= level["number"]
     ]
     return {
         "xp_gained": gained["xp"],
@@ -194,8 +198,8 @@ def reward_for(records: list[dict], session_id: str, modes: list[str]) -> dict |
     }
 
 
-def summary(records: list[dict], today: date, modes: list[str]) -> dict:
-    total = total_xp(records)
+def summary(records: list[dict], today: date, modes: list[str], unfrozen=(), opened=None) -> dict:
+    total = total_xp(records, unfrozen)
     level = level_for(total)
     return {
         "total_xp": total,
@@ -204,7 +208,7 @@ def summary(records: list[dict], today: date, modes: list[str]) -> dict:
             {"number": i + 1, "name": name, "xp_floor": floor}
             for i, (floor, name) in enumerate(LEVELS)
         ],
-        "streak_days": progress.streak(records, today) if records else 0,
+        "streak_days": progress.streak(records, today, unfrozen) if records else 0,
         "badges": badges(records, modes),
-        "items": items(level["number"]),
+        "items": items(level["number"], opened),
     }

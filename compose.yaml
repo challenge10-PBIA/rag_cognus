@@ -63,6 +63,8 @@ services:
     <<: *backend
     command: ["rag-cognus", "api", "--host", "0.0.0.0", "--port", "8001"]
     environment:
+      TZ: America/Sao_Paulo # spec 044 AC-1: o "dia" da ofensiva é o de Brasília
+      COGNUS_TZ: America/Sao_Paulo
       OLLAMA_BASE_URL: http://host.docker.internal:11434
       DATABASE_URL: postgresql://cognus:${POSTGRES_PASSWORD}@postgres:5432/cognus
       DATABASE_ALLOWED_HOSTS: postgres

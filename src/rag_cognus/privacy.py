@@ -39,6 +39,8 @@ def export(services, user: dict, modes: list[str]) -> dict:
         "gamification": gamification.summary(records, datetime.now(UTC).date(), modes),
         "evaluations": [mine.evaluation(ask_id) for ask_id in store.evaluation_ids(user["id"])],
         "asks": store.user_asks(user["id"]),
+        # Spec 044 AC-14: descongelamentos (gastos de foguinhos) e baús abertos.
+        "streak": {"unfreezes": mine.unfreezes(), "chests": mine.chests_opened()},
     }
 
 

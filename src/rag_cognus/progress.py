@@ -88,8 +88,31 @@ def _calm(record: dict) -> float | None:
     return None if after is None else (5 - after) / 4 * 100
 
 
-def streak(sessions: list[dict], today: date) -> int:
-    days = {_day(s) for s in sessions}
+# Spec 044 (D4): a regra de 15+ palavras vale para a sequência só a partir do lançamento.
+STREAK_VALID_SINCE = date(2026, 12, 1)
+MIN_WORDS = 15
+MIN_SECONDS = 10
+
+
+def is_valid(record: dict) -> bool:
+    """Sessão válida (spec 038): 15+ palavras; registros sem contagem: 10+ s."""
+    words = record.get("words")
+    if words is not None:
+        return words >= MIN_WORDS
+    return record.get("duration_seconds", 0) >= MIN_SECONDS
+
+
+def counts_for_streak(record: dict) -> bool:
+    """Antes do lançamento qualquer sessão conta (ninguém perde dias); depois, só as válidas."""
+    return _day(record) < STREAK_VALID_SINCE or is_valid(record)
+
+
+def streak_days(sessions: list[dict], unfrozen=()) -> set[date]:
+    return {_day(s) for s in sessions if counts_for_streak(s)} | set(unfrozen)
+
+
+def streak(sessions: list[dict], today: date, unfrozen=()) -> int:
+    days = streak_days(sessions, unfrozen)
     current = today if today in days else today - timedelta(days=1)
     count = 0
     while current in days:
@@ -98,8 +121,8 @@ def streak(sessions: list[dict], today: date) -> int:
     return count
 
 
-def longest_streak(sessions: list[dict]) -> int:
-    days = sorted({_day(s) for s in sessions})
+def longest_streak(sessions: list[dict], unfrozen=()) -> int:
+    days = sorted(streak_days(sessions, unfrozen))
     best = run = 0
     for i, day in enumerate(days):
         run = run + 1 if i and day - days[i - 1] == timedelta(days=1) else 1

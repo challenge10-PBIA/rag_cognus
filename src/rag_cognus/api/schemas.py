@@ -44,6 +44,7 @@ class Mascot(BaseModel):
     headwear: Literal[MASCOT_IDS["headwear"]]
     headwear_color: Literal[MASCOT_IDS["headwear_color"]]
     shirt: Literal[MASCOT_IDS["shirt"]]
+    accessory: Literal[MASCOT_IDS["accessory"]] = "nenhum"  # spec 044: antigos sem o campo
 
 
 class MascotIn(Mascot):
@@ -83,6 +84,7 @@ class MascotOption(BaseModel):
     label: str
     hex: str | None
     unlock_level: int = 0  # spec 038: nível que libera o item (0 = livre)
+    unlock_streak: int | None = None  # spec 044: baú de N dias que libera o item
     locked: bool = False
 
 
@@ -92,6 +94,7 @@ class MascotPalette(BaseModel):
     headwear: list[MascotOption]
     headwear_color: list[MascotOption]
     shirt: list[MascotOption]
+    accessory: list[MascotOption] = []
 
 
 class MascotOptions(BaseModel):
@@ -464,11 +467,12 @@ class Badge(BaseModel):
 
 
 class MascotItem(BaseModel):
-    slot: Literal["headwear", "shirt", "headwear_color"]
+    slot: Literal["headwear", "shirt", "headwear_color", "accessory"]
     id: str
     label: str
     hex: str | None
     unlock_level: int
+    unlock_streak: int | None = None  # spec 044
     unlocked: bool
 
 
@@ -485,12 +489,99 @@ class Reward(BaseModel):
     level_up: bool
     badges_unlocked: list[Badge]
     items_unlocked: list[MascotItem]
+    foguinhos_gained: int = 0  # spec 044: sessão + missões + dia perfeito desta sessão
 
 
 class LevelStep(BaseModel):
     number: int
     name: str
     xp_floor: int
+
+
+# ---------- spec 044: Chama da Voz ----------
+StreakState = Literal["ativa", "em_risco", "congelada", "apagada"]
+
+
+class StreakStage(BaseModel):
+    id: Literal["fagulha", "faisca", "chama", "fogueira", "azul", "dourada"]
+    label: str
+    min_days: int
+
+
+class StreakUnfreeze(BaseModel):
+    cost: int
+    deadline: str | None
+    missed_day: str | None
+    affordable: bool
+
+
+class StreakMission(BaseModel):
+    id: Literal["minutos", "ritmo", "vicios"]
+    label: str
+    target: float
+    progress: float
+    done: bool
+
+
+class StreakMilestone(BaseModel):
+    days: int
+    stage_id: str | None
+    chest: bool
+    reached: bool
+    opened: bool
+
+
+class NextMilestone(BaseModel):
+    days: int
+    stage_id: str | None
+    chest: bool
+    remaining: int
+
+
+class Streak(BaseModel):
+    days: int
+    stage: StreakStage
+    state: StreakState
+    foguinhos: int
+    unfreeze: StreakUnfreeze
+    missions: list[StreakMission]
+    perfect_today: bool
+    next_milestone: NextMilestone | None
+    pending_chests: list[int]
+    milestones: list[StreakMilestone]
+
+
+class StreakOut(BaseModel):
+    streak: Streak
+
+
+class ChestItem(BaseModel):
+    slot: str
+    id: str
+    label: str
+
+
+class ChestOut(BaseModel):
+    foguinhos: int
+    item: ChestItem | None
+    streak: Streak
+
+
+class StreakErrorOut(BaseModel):
+    detail: str
+    code: str
+
+
+class CalendarDay(BaseModel):
+    date: str
+    trained: bool
+    unfrozen: bool
+    perfect: bool
+
+
+class StreakCalendar(BaseModel):
+    month: str
+    days: list[CalendarDay]
 
 
 class Gamification(BaseModel):
@@ -500,6 +591,7 @@ class Gamification(BaseModel):
     streak_days: int
     badges: list[Badge]
     items: list[MascotItem]
+    streak: Streak | None = None  # spec 044
 
 
 class SessionResult(BaseModel):

@@ -789,6 +789,7 @@ DEFAULT_MASCOT = {
     "headwear": "gorro",
     "headwear_color": "petroleo",
     "shirt": "menta",
+    "accessory": "nenhum",
 }
 CUSTOM = {
     "figure": "feminino",
@@ -796,6 +797,7 @@ CUSTOM = {
     "headwear": "cabelo_cacheado",
     "headwear_color": "ruivo",
     "shirt": "coral",
+    "accessory": "nenhum",
 }
 
 
@@ -875,7 +877,7 @@ def test_mascot_options_endpoint(client):  # spec 008 AC-6
 
     got = client.get("/v1/profile/mascot/options")
     assert got.status_code == 200, got.text
-    assert got.json() == mascot.options(level=1)  # spec 038: nível 1 sem sessões
+    assert got.json() == mascot.options(level=1, opened=[])  # 038 nível 1; 044 nenhum baú aberto
     schemas = client.app.openapi()["components"]["schemas"]
     assert "MascotOptions" in schemas
 
@@ -888,7 +890,7 @@ def test_018_options_lists_figure_first(client):  # spec 018 AC-4
     from rag_cognus import mascot
 
     body = client.get("/v1/profile/mascot/options").json()
-    assert body == mascot.options(level=1)  # spec 038: nível 1 sem sessões
+    assert body == mascot.options(level=1, opened=[])  # 038 nível 1; 044 nenhum baú aberto
     assert next(iter(body["options"])) == "figure"
     assert body["default"]["figure"] == "masculino"
     schemas = client.app.openapi()["components"]["schemas"]

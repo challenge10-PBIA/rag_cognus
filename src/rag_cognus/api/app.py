@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -17,10 +17,11 @@ import httpx
 import mlflow
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from rag_cognus import (
+    clock,
     coach,
     exercises,
     feedback,
@@ -29,6 +30,7 @@ from rag_cognus import (
     progress,
     scenarios,
     speech,
+    streak,
     voice,
 )
 from rag_cognus.agents.communication import CommunicationAgent
@@ -353,7 +355,7 @@ class Services:
 
 
 def _now() -> str:
-    return datetime.now().isoformat(timespec="seconds")
+    return clock.now().isoformat(timespec="seconds")  # spec 044 AC-1: fuso do usuário
 
 
 def _pillar_detail(name: str, pillar: dict) -> str:
@@ -565,8 +567,31 @@ def _record(result: dict) -> dict:
     }
 
 
+def _unfrozen(store) -> set[date]:
+    return {date.fromisoformat(u["day"]) for u in store.unfreezes()}
+
+
 def _reward(store: Store, session_id: str) -> dict | None:
-    return gamification.reward_for(store.records(), session_id, list(MODES))
+    records = store.records()
+    reward = gamification.reward_for(records, session_id, list(MODES), _unfrozen(store))
+    if reward is not None:  # spec 044: foguinhos desta sessão
+        reward["foguinhos_gained"] = streak.foguinhos_for(records, session_id)
+    return reward
+
+
+def _streak_block(store) -> dict:
+    """Bloco `streak` da spec 044 para o usuário do `store`."""
+    return streak.status(
+        store.records(),
+        _unfrozen(store),
+        clock.now(),
+        unfreezes=store.unfreezes(),
+        opened=store.chests_opened(),
+    )
+
+
+def _streak_error(code: str, detail: str) -> JSONResponse:
+    return JSONResponse({"detail": detail, "code": code}, status_code=422)
 
 
 def _badge(result: dict) -> dict | None:
@@ -881,9 +906,13 @@ def create_app(services: Services | None = None) -> FastAPI:
     @app.put("/v1/profile", response_model=s.Profile)
     def put_profile(body: s.ProfileIn):
         chosen = body.mascot.model_dump() if body.mascot else None
-        locked = mascot.locked_item(chosen, current_level()) if chosen else None
-        if locked:  # spec 038 AC-5
-            raise HTTPException(422, f"Desbloqueie no nível {locked[2]}.")
+        opened = [c["milestone"] for c in store.chests_opened()]
+        locked = mascot.locked_item(chosen, current_level(), opened) if chosen else None
+        if locked:  # spec 038 AC-5; spec 044 AC-10 (itens de baú)
+            reason = locked[2]
+            raise HTTPException(
+                422, reason if isinstance(reason, str) else f"Desbloqueie no nível {reason}."
+            )
         store.save_profile(body.name, body.daily_goal_minutes, chosen)
         return current_profile()
 
@@ -892,11 +921,66 @@ def create_app(services: Services | None = None) -> FastAPI:
 
     @app.get("/v1/profile/mascot/options", response_model=s.MascotOptions)
     def mascot_options():
-        return mascot.options(level=current_level())  # spec 038 AC-5
+        opened = [c["milestone"] for c in store.chests_opened()]  # spec 044 AC-10
+        return mascot.options(level=current_level(), opened=opened)
 
     @app.get("/v1/gamification", response_model=s.Gamification)
     def get_gamification():
-        return gamification.summary(store.records(), date.today(), list(MODES))
+        opened = [c["milestone"] for c in store.chests_opened()]
+        body = gamification.summary(
+            store.records(), clock.today(), list(MODES), _unfrozen(store), opened
+        )
+        return body | {"streak": _streak_block(store)}
+
+    # ---------- spec 044: Chama da Voz ----------
+    @app.post(
+        "/v1/streak/unfreeze",
+        response_model=s.StreakOut,
+        responses={422: {"model": s.StreakErrorOut}},
+    )
+    def unfreeze_streak():
+        block = _streak_block(store)
+        info = block["unfreeze"]
+        if block["state"] != "congelada" or not info["missed_day"]:
+            gap = streak.expired_gap(store.records(), _unfrozen(store), clock.now())
+            if gap:
+                return _streak_error(
+                    "deadline_passed", "O prazo para descongelar acabou e a chama apagou."
+                )
+            return _streak_error("nothing_frozen", "A sua chama não está congelada.")
+        if block["foguinhos"] < info["cost"]:
+            return _streak_error(
+                "insufficient_balance",
+                f"Descongelar custa {info['cost']} foguinhos; você tem {block['foguinhos']}.",
+            )
+        store.add_unfreeze(info["missed_day"], _now(), info["cost"])
+        return {"streak": _streak_block(store)}
+
+    @app.post(
+        "/v1/streak/chests/{milestone}/open",
+        response_model=s.ChestOut,
+        responses={404: {}, 409: {}, 422: {"model": s.StreakErrorOut}},
+    )
+    def open_chest(milestone: int):
+        if milestone not in streak.MILESTONES:
+            raise HTTPException(404, "Não existe baú nesse marco.")
+        if milestone in {c["milestone"] for c in store.chests_opened()}:
+            raise HTTPException(409, "Este baú já foi aberto.")
+        if milestone not in _streak_block(store)["pending_chests"]:
+            return _streak_error(
+                "milestone_not_reached", f"Chegue a {milestone} dias seguidos para abrir."
+            )
+        prize = streak.chest_reward(store.user_id, milestone)
+        item = prize["item"]
+        if not store.add_chest(milestone, _now(), prize["foguinhos"], item and item["id"]):
+            raise HTTPException(409, "Este baú já foi aberto.")
+        return {"foguinhos": prize["foguinhos"], "item": item, "streak": _streak_block(store)}
+
+    @app.get("/v1/streak/calendar", response_model=s.StreakCalendar)
+    def streak_calendar(month: str = Query(..., pattern=r"^\d{4}-(0[1-9]|1[0-2])$")):
+        year, number = (int(x) for x in month.split("-"))
+        days = streak.calendar(store.records(), _unfrozen(store), year, number)
+        return {"month": month, "days": days}
 
     @app.post("/v1/sessions", response_model=s.SessionResult, status_code=201)
     def create_session(
@@ -992,7 +1076,7 @@ def create_app(services: Services | None = None) -> FastAPI:
 
     @app.get("/v1/home", response_model=s.Home)
     def home():
-        today = date.today()
+        today = clock.today()
         records, results = store.records(), store.sessions()
         profile = current_profile()
         latest = None
@@ -1012,7 +1096,7 @@ def create_app(services: Services | None = None) -> FastAPI:
         week = progress.summary(records, "week", today)
         return {
             "profile": profile,
-            "streak_days": progress.streak(records, today),
+            "streak_days": progress.streak(records, today, _unfrozen(store)),
             "daily_goal": progress.daily_goal(records, today, profile["daily_goal_minutes"]),
             "level": week["level"] if records else progress.level(None),
             "latest": latest,
@@ -1022,7 +1106,7 @@ def create_app(services: Services | None = None) -> FastAPI:
 
     @app.get("/v1/progress", response_model=s.Progress)
     def get_progress(period: str = Query("week", pattern="^(week|month|quarter)$")):
-        today = date.today()
+        today = clock.today()
         records = store.records()
         goal = store.profile().get("daily_goal_minutes")
         data = progress.summary(records, period, today, goal_minutes=goal)
@@ -1037,7 +1121,7 @@ def create_app(services: Services | None = None) -> FastAPI:
         ]
         return data | {
             "modes": modes,
-            "streak_days": progress.streak(records, today),
+            "streak_days": progress.streak(records, today, _unfrozen(store)),
             "achievements": progress.achievements(records, today),
             "guidance": guidance,
         }
@@ -1171,7 +1255,7 @@ def create_app(services: Services | None = None) -> FastAPI:
     def coach_data(session_id: str | None = None, ask_id: str | None = None) -> dict:
         return {
             "records": store.records(),
-            "today": date.today(),
+            "today": clock.today(),
             "profile": current_profile(),
             "session": store.session(session_id) if session_id else None,
             "evaluation": store.evaluation(ask_id) if ask_id else None,

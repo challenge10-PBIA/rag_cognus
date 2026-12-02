@@ -4,7 +4,7 @@ import pytest
 
 from rag_cognus import mascot
 
-FIELDS = ("figure", "skin", "headwear", "headwear_color", "shirt")
+FIELDS = ("figure", "skin", "headwear", "headwear_color", "shirt", "accessory")  # 044
 
 
 def test_ac1_options_default_and_normalize():  # AC-1
@@ -31,6 +31,7 @@ def test_ac1_options_default_and_normalize():  # AC-1
         "headwear": "gorro",
         "headwear_color": "petroleo",
         "shirt": "menta",
+        "accessory": "nenhum",
     }
     assert mascot.DEFAULT_MASCOT == default
 
@@ -40,6 +41,7 @@ def test_ac1_options_default_and_normalize():  # AC-1
         "headwear": "nenhum",
         "headwear_color": "ruivo",
         "shirt": "coral",
+        "accessory": "nenhum",
     }
     assert mascot.normalize(custom) == custom
     assert mascot.normalize(custom | {"extra": 1}) == custom
@@ -63,6 +65,7 @@ OLD_FIELDS = {
     "headwear": "cabelo_cacheado",
     "headwear_color": "ruivo",
     "shirt": "coral",
+    "accessory": "nenhum",
 }
 
 
@@ -74,7 +77,7 @@ def test_018_ac1_figure_is_first_and_others_unchanged():  # spec 018 AC-1
         {"id": "feminino", "label": "Feminino", "hex": None},
     ]
     assert mascot.IDS["figure"] == ("masculino", "feminino")
-    assert [len(options[f]) for f in FIELDS[1:]] == [6, 4, 10, 6]
+    assert [len(options[f]) for f in FIELDS[1:]] == [6, 4, 10, 6, 1]
     assert [o["hex"] for o in options["skin"]] == [
         "#F6D5BF",
         "#EBBE97",
@@ -112,6 +115,7 @@ def test_018_ac2_default_mascot():  # spec 018 AC-2
         "headwear": "gorro",
         "headwear_color": "petroleo",
         "shirt": "menta",
+        "accessory": "nenhum",
     }
     assert mascot.options()["default"] == mascot.DEFAULT_MASCOT
 

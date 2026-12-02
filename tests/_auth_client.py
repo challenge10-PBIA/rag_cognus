@@ -16,11 +16,13 @@ class TestClient(_TestClient):
 
     __test__ = False
 
-    def __init__(self, app, *args, **kwargs):
+    def __init__(self, app, *args, email: str | None = None, **kwargs):
         super().__init__(app, *args, **kwargs)
-        out = self.post("/v1/auth/register", json=OWNER)
+        account = OWNER | ({"email": email} if email else {})  # outro usuário (spec 044)
+        self.password = account["password"]
+        out = self.post("/v1/auth/register", json=account)
         if out.status_code == 409:
-            login = {"email": OWNER["email"], "password": OWNER["password"]}
+            login = {"email": account["email"], "password": account["password"]}
             out = self.post("/v1/auth/login", json=login)
         assert out.status_code in (200, 201), out.text
         self.user_id = out.json()["user"]["id"]

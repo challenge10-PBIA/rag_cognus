@@ -48,6 +48,8 @@ MASCOT_OPTIONS: dict[str, list[dict]] = {
         ("coral", "Coral", "#E7735A"),
         ("mostarda", "Mostarda", "#E0A82E"),
     ),
+    # Spec 044: acessório (último campo); os itens vêm só dos baús da Chama da Voz.
+    "accessory": _opts(("nenhum", "Nenhum", None)),
 }
 
 DEFAULT_MASCOT: dict = {
@@ -56,6 +58,7 @@ DEFAULT_MASCOT: dict = {
     "headwear": "gorro",
     "headwear_color": "petroleo",
     "shirt": "menta",
+    "accessory": "nenhum",
 }
 
 # Spec 038: cosméticos desbloqueados por nível (pele e figura nunca bloqueiam).
@@ -86,7 +89,30 @@ UNLOCKABLE: list[dict] = [
     {"slot": "shirt", "id": "galaxia", "label": "Galáxia", "hex": "#3B2A6B", "unlock_level": 8},
     {"slot": "headwear", "id": "coroa", "label": "Coroa", "hex": None, "unlock_level": 9},
 ]
+# Spec 044 (D5): itens exclusivos dos baús da Chama da Voz (liberados ao abrir o baú).
+_STREAK_ITEMS = (
+    (7, "accessory", "cachecol_chamas", "Cachecol de chamas"),
+    (14, "accessory", "broche_fogueira", "Broche de fogueira"),
+    (30, "accessory", "aura_azul", "Aura azul"),
+    (60, "headwear", "headset_fogo", "Headset de fogo"),
+    (100, "headwear", "coroa_chamas", "Coroa de chamas"),
+    (365, "headwear", "cabelo_fogo", "Cabelo de fogo"),
+)
+for _days, _slot, _id, _label in _STREAK_ITEMS:
+    UNLOCKABLE.append(
+        {
+            "slot": _slot,
+            "id": _id,
+            "label": _label,
+            "hex": None,
+            "unlock_level": 0,
+            "unlock_streak": _days,
+        }
+    )
 _UNLOCK_AT = {(o["slot"], o["id"]): o["unlock_level"] for o in UNLOCKABLE}
+_STREAK_AT = {
+    (o["slot"], o["id"]): o["unlock_streak"] for o in UNLOCKABLE if o.get("unlock_streak")
+}
 
 IDS: dict[str, tuple[str, ...]] = {
     field: tuple(o["id"] for o in options)
@@ -99,12 +125,28 @@ def unlockables() -> list[dict]:
     return copy.deepcopy(UNLOCKABLE)
 
 
-def locked_item(chosen: dict, level: int) -> tuple[str, str, int] | None:
-    """Primeiro item escolhido acima do nível do usuário: (campo, id, nível necessário)."""
+def streak_item(milestone: int) -> dict | None:
+    """Item exclusivo do baú de `milestone` dias (spec 044), ou None."""
+    item = next((o for o in UNLOCKABLE if o.get("unlock_streak") == milestone), None)
+    return {k: item[k] for k in ("slot", "id", "label")} if item else None
+
+
+def _is_locked(slot: str, item_id: str, level: int | None, opened) -> bool:
+    if level is not None and _UNLOCK_AT.get((slot, item_id), 0) > level:
+        return True
+    needed = _STREAK_AT.get((slot, item_id))
+    return bool(needed) and opened is not None and needed not in set(opened)
+
+
+def locked_item(chosen: dict, level: int, opened=None) -> tuple[str, str, object] | None:
+    """Primeiro item escolhido e bloqueado: (campo, id, nível necessário ou mensagem do baú)."""
     for field, value in (chosen or {}).items():
         needed = _UNLOCK_AT.get((field, value), 0)
         if needed > level:
             return field, value, needed
+        streak = _STREAK_AT.get((field, value))
+        if streak and streak not in set(opened or ()):
+            return field, value, f"Abra o baú de {streak} dias."
     return None
 
 
@@ -119,19 +161,17 @@ def normalize(raw: object) -> dict:
     }
 
 
-def options(level: int | None = None) -> dict:
+def options(level: int | None = None, opened=None) -> dict:
     """Corpo de `GET /v1/profile/mascot/options`; com `level`, marca o que está bloqueado.
 
     Spec 038: cada opção traz `unlock_level` (0 = livre) e `locked`; sem `level`, nada bloqueia.
     """
     palette = {}
     for field, base in MASCOT_OPTIONS.items():
-        rows = [dict(o, unlock_level=0) for o in base] + [
-            {k: o[k] for k in ("id", "label", "hex", "unlock_level")}
+        rows = [dict(o, unlock_level=0, unlock_streak=None) for o in base] + [
+            {k: o.get(k) for k in ("id", "label", "hex", "unlock_level", "unlock_streak")}
             for o in UNLOCKABLE
             if o["slot"] == field
         ]
-        palette[field] = [
-            r | {"locked": level is not None and r["unlock_level"] > level} for r in rows
-        ]
+        palette[field] = [r | {"locked": _is_locked(field, r["id"], level, opened)} for r in rows]
     return {"options": palette, "default": dict(DEFAULT_MASCOT)}

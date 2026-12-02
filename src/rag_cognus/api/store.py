@@ -250,6 +250,64 @@ class _Accounts:
     def _drop_audio(self, user_id: str) -> None:
         shutil.rmtree(self.folder / "sessions" / _user_id(user_id), ignore_errors=True)
 
+    # ---------- Chama da Voz (spec 044) ----------
+    def _streak_ddl(self) -> list[str]:
+        postgres = self._cast_id("id") != "id"  # o PostgresStore converte uuid para texto
+        uid = "uuid REFERENCES app.users(id)" if postgres else "TEXT REFERENCES users(id)"
+        return [
+            f"CREATE TABLE IF NOT EXISTS {{t}}unfreezes (user_id {uid} ON DELETE CASCADE "
+            "NOT NULL, day TEXT NOT NULL, unfrozen_at TEXT NOT NULL, cost INTEGER NOT NULL, "
+            "PRIMARY KEY (user_id, day))",
+            f"CREATE TABLE IF NOT EXISTS {{t}}chests_opened (user_id {uid} ON DELETE CASCADE "
+            "NOT NULL, milestone INTEGER NOT NULL, opened_at TEXT NOT NULL, "
+            "foguinhos INTEGER NOT NULL, item TEXT, PRIMARY KEY (user_id, milestone))",
+        ]
+
+    def _ensure_streak(self) -> None:
+        if getattr(self, "_streak_ready", False):
+            return
+        for ddl in self._streak_ddl():
+            self._q(ddl)
+        self._streak_ready = True
+
+    def unfreezes(self) -> list[dict]:
+        self._ensure_streak()
+        rows = self._q(
+            "SELECT day, unfrozen_at, cost FROM {t}unfreezes WHERE user_id = ? ORDER BY day",
+            (self.user_id,),
+        )
+        return [{"day": r[0], "unfrozen_at": r[1], "cost": r[2]} for r in rows]
+
+    def add_unfreeze(self, day: str, at: str, cost: int) -> bool:
+        self._ensure_streak()
+        rows = self._q(
+            "INSERT INTO {t}unfreezes (user_id, day, unfrozen_at, cost) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT DO NOTHING RETURNING day",
+            (self.user_id, day, at, cost),
+        )
+        return bool(rows)
+
+    def chests_opened(self) -> list[dict]:
+        self._ensure_streak()
+        rows = self._q(
+            "SELECT milestone, opened_at, foguinhos, item FROM {t}chests_opened "
+            "WHERE user_id = ? ORDER BY milestone",
+            (self.user_id,),
+        )
+        return [
+            {"milestone": r[0], "opened_at": r[1], "foguinhos": r[2], "item": r[3]} for r in rows
+        ]
+
+    def add_chest(self, milestone: int, at: str, foguinhos: int, item: str | None) -> bool:
+        """Grava o baú aberto; False se já estava aberto (único por usuário e marco)."""
+        self._ensure_streak()
+        rows = self._q(
+            "INSERT INTO {t}chests_opened (user_id, milestone, opened_at, foguinhos, item) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING milestone",
+            (self.user_id, milestone, at, foguinhos, item),
+        )
+        return bool(rows)
+
     # ---------- LGPD (spec 043) ----------
     KEEP_STATE = ("onboarding", "privacy", "mascot_settings")  # preferências, não histórico
 
@@ -260,6 +318,11 @@ class _Accounts:
         for table in ("sessions", "habits", "evaluations"):
             rows = self._q(f"SELECT count(*) FROM {{t}}{table} WHERE user_id = ?", (uid,))
             counts[table] = int(rows[0][0])
+            self._q(f"DELETE FROM {{t}}{table} WHERE user_id = ?", (uid,))
+        self._ensure_streak()  # spec 044 AC-14: descongelamentos e baús também saem
+        for table, key in (("unfreezes", "unfreezes"), ("chests_opened", "chests")):
+            rows = self._q(f"SELECT count(*) FROM {{t}}{table} WHERE user_id = ?", (uid,))
+            counts[key] = int(rows[0][0])
             self._q(f"DELETE FROM {{t}}{table} WHERE user_id = ?", (uid,))
         marks = ", ".join("?" for _ in self.KEEP_STATE)
         self._q(
