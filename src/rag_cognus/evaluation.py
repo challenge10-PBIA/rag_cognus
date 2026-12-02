@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -30,6 +31,75 @@ def configure_tracking(settings: Settings):
         mlflow.set_experiment(settings.experiment)
     # Spec 036 AC-2: chamadas LangChain/ChatOllama viram filhos do span ativo (tokens inclusos).
     mlflow.langchain.autolog(silent=True)
+
+
+# Spec 047: o tracking (experimento + autolog) é configurado uma vez por URI, assim que o MLflow
+# responder. Se ele não respondia na subida da API, a configuração roda em segundo plano quando a
+# checagem de saúde em cache o vê de volta, sem segurar requisições.
+_TRACKING_LOCK = threading.Lock()
+_TRACKING_READY: set[str] = set()
+_TRACKING_THREAD: threading.Thread | None = None
+
+
+def _health(uri: str) -> bool:
+    from rag_cognus.cli import mlflow_available  # checagem em cache (30 s)
+
+    return mlflow_available(uri)
+
+
+def mark_tracking_ready(settings: Settings) -> None:
+    """A subida da API já configurou o tracking (MLflow no ar)."""
+    with _TRACKING_LOCK:
+        _TRACKING_READY.add(settings.tracking_uri)
+
+
+def ensure_tracking(settings: Settings, *, available=None, configure=None) -> bool:
+    """Tracking configurado? Se não e o MLflow voltou, configura em segundo plano (uma vez).
+
+    Devolve `True` só quando já está configurado; nunca espera a configuração terminar.
+    """
+    global _TRACKING_THREAD
+    uri = settings.tracking_uri
+    if uri in _TRACKING_READY:
+        return True
+    if not (available or _health)(uri):
+        return False
+    configure = configure or configure_tracking
+    with _TRACKING_LOCK:
+        if uri in _TRACKING_READY or (_TRACKING_THREAD and _TRACKING_THREAD.is_alive()):
+            return uri in _TRACKING_READY
+
+        def run():
+            try:
+                configure(settings)
+            except Exception as exc:  # MLflow caiu de novo: a próxima requisição tenta outra vez
+                print(f"Aviso: tracking do MLflow ainda não configurado ({exc}).")
+                return
+            with _TRACKING_LOCK:
+                _TRACKING_READY.add(uri)
+            print(f"MLflow de volta em {uri}: tracking configurado (experimento e autolog).")
+
+        _TRACKING_THREAD = threading.Thread(target=run, name="mlflow-tracking", daemon=True)
+        _TRACKING_THREAD.start()
+    return False
+
+
+def wait_tracking(timeout: float | None = None) -> bool:
+    """Espera a configuração em segundo plano terminar (testes). `True` se não há nada rodando."""
+    thread = _TRACKING_THREAD
+    if thread is not None:
+        thread.join(timeout)
+        return not thread.is_alive()
+    return True
+
+
+def reset_tracking_state() -> None:
+    """Esquece o estado (testes)."""
+    global _TRACKING_THREAD
+    wait_tracking(5)
+    with _TRACKING_LOCK:
+        _TRACKING_READY.clear()
+        _TRACKING_THREAD = None
 
 
 def load_cases(path: str | Path) -> list[dict]:

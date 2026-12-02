@@ -825,6 +825,15 @@ def create_app(services: Services | None = None) -> FastAPI:
         allow_headers=["*"],
         expose_headers=["X-Voice-Cache", "X-Voice-Provider"],  # spec 027: o front lê
     )
+
+    @app.middleware("http")
+    async def _tracking(request, call_next):
+        # Spec 047: se o MLflow subiu depois da API, configura o tracing (uma vez, em segundo plano).
+        from rag_cognus import evaluation
+
+        evaluation.ensure_tracking(services.settings)
+        return await call_next(request)
+
     registry = api_metrics.create_registry()  # um por app (spec 016 AC-11)
     app.add_middleware(api_metrics.MetricsMiddleware, registry=registry)
     store = UserStore(services.store)  # spec 042: sempre o usuário do token

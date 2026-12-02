@@ -76,7 +76,7 @@ services:
       postgres:
         condition: service_healthy
       mlflow:
-        condition: service_started
+        condition: service_healthy # spec 047: a API só sobe com o MLflow respondendo
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8001/v1/health"]
       interval: 15s

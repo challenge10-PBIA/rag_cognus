@@ -214,7 +214,7 @@ def serve_api(host: str, port: int):
     import uvicorn
 
     from rag_cognus.api.app import Services, create_app
-    from rag_cognus.evaluation import configure_tracking
+    from rag_cognus.evaluation import configure_tracking, mark_tracking_ready
 
     # Se o MLflow cair com a API no ar, um pedido não deve ficar minutos em retry/backoff.
     os.environ.setdefault("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "2")
@@ -232,9 +232,11 @@ def serve_api(host: str, port: int):
 
         mlflow.set_tracking_uri(ensure_local_tracking(settings.tracking_uri))
         print(warning.format(f"{settings.tracking_uri} não responde"))
+        print("O tracing é configurado assim que o MLflow responder (spec 047).")
     else:
         try:
             configure_tracking(settings)
+            mark_tracking_ready(settings)
         except Exception as exc:  # sem MLflow a API funciona; o tracing não é desligado
             print(warning.format(exc))
     print(f"Cognus API em http://{host}:{port}  (documentação: /docs)")

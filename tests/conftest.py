@@ -11,6 +11,14 @@ def auth_secret(monkeypatch):
     monkeypatch.setenv("AUTH_JWT_SECRET", "segredo-de-teste-" + "x" * 40)
 
 
+@pytest.fixture(autouse=True)
+def no_real_mlflow_recovery(monkeypatch):
+    """Spec 047: o middleware da API nunca consulta nem configura o MLflow real nos testes."""
+    from rag_cognus import evaluation
+
+    monkeypatch.setattr(evaluation, "_health", lambda uri: False)
+
+
 @pytest.fixture(scope="session", autouse=True)
 def isolated_tracking(tmp_path_factory):
     uri = "sqlite:///" + str(tmp_path_factory.mktemp("tracking") / "mlflow.db")
