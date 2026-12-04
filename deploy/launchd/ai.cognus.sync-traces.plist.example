@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Modelo do LaunchAgent do sync diário de traces (spec 048, AC-13).
+  Troque __REPO__ pelo caminho absoluto do repositório e __HOME__ pelo seu $HOME.
+  Sem segredos aqui: o comando lê a configuração do próprio repositório.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>ai.cognus.sync-traces</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__REPO__/.venv/bin/rag-cognus</string>
+    <string>sync-traces</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__REPO__</string>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>3</integer>
+    <key>Minute</key>
+    <integer>0</integer>
+  </dict>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/rag-cognus/sync-traces.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/rag-cognus/sync-traces.log</string>
+</dict>
+</plist>

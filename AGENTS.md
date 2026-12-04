@@ -5,7 +5,9 @@ Contexto para agentes de código (Hermes Agent, Claude Code, Codex). Seja curto 
 ## Projeto
 RAG em Python 3.11+: lê a Gold `cognus.gold.vw_rag_conhecimento` (Databricks, só leitura),
 recupera com BM25/embeddings, responde com `eriktonon/deepseek-v4.1-flash-1017:latest` (9B, base Qwen3.5) no Ollama e registra avaliações no
-MLflow **local** (`http://127.0.0.1:5001`; URIs `databricks://` são proibidas).
+MLflow **local** (`http://127.0.0.1:5001`). URIs `databricks://` são proibidas no tracking em
+tempo real; a única exceção é o destino do `rag-cognus sync-traces` (spec 048), lido de
+`MLFLOW_SYNC_TRACKING_URI`.
 
 | Módulo (`src/rag_cognus/`) | Papel | Teste |
 |---|---|---|
@@ -26,13 +28,14 @@ MLflow **local** (`http://127.0.0.1:5001`; URIs `databricks://` são proibidas).
 | `mascot.py` | Paleta fechada do mascote do perfil (spec 008) | `tests/test_mascot.py` |
 | `coach.py` | Mascote coach: dicas por regras, fatos e explicações com guarda de números (spec 013) | `tests/test_coach.py` |
 | `auth/` | Login (spec 042): Argon2id, JWT 15 min, refresh rotacionado, limite de tentativas | `tests/test_auth.py`, `tests/test_auth_api.py` |
+| `trace_sync.py` | Sync diário de traces local → Databricks UC (spec 048) | `tests/test_trace_sync.py` |
 | `cli.py` | Comando `rag-cognus` | — |
 
 ## Comandos
 - Harness completo (lint + format + testes): `python hermes/harness/check.py`
 - Só testes afetados pelo diff: `python hermes/harness/check.py --changed`
 - Um teste: `.venv/bin/python -m pytest -q tests/test_chain.py -k nome`
-- Nunca rode `sync-gold`, `evaluate` ou chamadas reais ao Databricks/Ollama em testes.
+- Nunca rode `sync-gold`, `sync-traces`, `evaluate` ou chamadas reais ao Databricks/Ollama em testes.
 
 ## Fluxo obrigatório (SDD → TDD → Harness)
 1. **Spec**: mudança de comportamento começa em `specs/NNN-slug.md` (modelo em

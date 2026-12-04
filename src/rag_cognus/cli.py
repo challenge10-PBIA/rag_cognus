@@ -375,6 +375,30 @@ def voice_pregen(
     return 0
 
 
+def sync_traces() -> int:
+    """Spec 048: envia os traces locais ao MLflow do Databricks. Saídas: 0 ok, 1 falha, 2 config."""
+    from rag_cognus.config import SyncConfigError, SyncSettings
+
+    try:
+        sync = SyncSettings.from_env()
+        settings = Settings.from_env()
+    except SyncConfigError as exc:
+        print(f"{exc} Preencha no .env e rode de novo.", file=sys.stderr)
+        return 2
+    except ValueError as exc:  # schema gold, URI fora do Databricks ou MLflow local inválido
+        print(f"Configuração inválida do sync de traces: {exc}", file=sys.stderr)
+        return 2
+    from rag_cognus.trace_sync import format_report, run_sync
+
+    try:
+        report = run_sync(settings, sync)
+    except Exception as exc:  # perfil ausente, rede: sem traceback (pode conter valores do .env)
+        print(f"Sync de traces falhou: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    print(format_report(report))
+    return report.exit_code
+
+
 def main():
     load_dotenv()
     parser = argparse.ArgumentParser(description="Cognus: Gold → LangChain/Ollama → MLflow local")
@@ -437,6 +461,7 @@ def main():
     pg.add_argument("--only", action="append", help="Gerar só este passo (id; repetível)")
     pg.add_argument("--yes", action="store_true", help="Não pedir confirmação")
     sub.add_parser("sync-gold", help="Ler a Gold com OAuth e SQL Warehouse")
+    sub.add_parser("sync-traces", help="Enviar os traces locais ao MLflow do Databricks")
     ask = sub.add_parser("ask")
     ask.add_argument("query")
     ask.add_argument("--niche")
@@ -545,6 +570,9 @@ def main():
                 yes=args.yes,
             )
         )
+
+    if args.command == "sync-traces":
+        raise SystemExit(sync_traces())
 
     if args.command == "mlflow-check":
         try:

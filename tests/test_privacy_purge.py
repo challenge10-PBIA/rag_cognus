@@ -286,3 +286,60 @@ def test_claim_marks_the_legacy_owner_postgres(tmp_path, pg_url):  # AC-5
     store.claim_pending(owner)
     assert store.is_legacy_owner(owner) and store.legacy_claim()["user_id"] == owner
     store.close()
+
+
+# ---------- Spec 048 AC-9/AC-10: tombstones para o sync de traces ----------
+def _tombstones(folder: Path) -> list[tuple]:
+    import sqlite3
+
+    with sqlite3.connect(folder / "trace_sync.db") as conn:
+        return conn.execute(
+            "SELECT owner_tag, local_trace_id, propagated_at FROM trace_sync_tombstone ORDER BY id"
+        ).fetchall()
+
+
+def test_purge_user_grava_tombstone_so_com_pseudonimo(tmp_path):  # spec 048 AC-9
+    folder = tmp_path / "app"
+    me = str(uuid.uuid4())
+    purge_user(Settings(), me, folder=folder, purger=DownPurger())
+    assert _tombstones(folder) == [(user_tag(me), None, None)]
+    raw = (folder / "trace_sync.db").read_bytes()
+    assert me.encode() not in raw
+    purge_user(Settings(), me, folder=folder, purger=DownPurger())
+    assert len(_tombstones(folder)) == 1  # idempotente
+
+
+class ListingPurger:
+    """MLflow que acha 2 traces do titular e apaga sem erro."""
+
+    def user_traces(self, tag):
+        return ["tr-a", "tr-b"]
+
+    def delete_trace(self, trace_id):
+        return 1
+
+
+def test_traces_achados_na_purga_viram_tombstones(tmp_path):  # spec 048 AC-10
+    folder = tmp_path / "app"
+    me = str(uuid.uuid4())
+    result = purge_user(Settings(), me, folder=folder, purger=ListingPurger())
+    assert result["mlflow_traces"] == 2
+    rows = _tombstones(folder)
+    assert (user_tag(me), None, None) in rows
+    assert {r[1] for r in rows if r[1]} == {"tr-a", "tr-b"}
+
+
+@pytest.mark.postgres
+def test_purge_user_postgres_grava_tombstone(tmp_path, pg_url):  # spec 048 AC-9
+    settings = dataclasses.replace(Settings(), database_url=pg_url)
+    PostgresStore(tmp_path / "app", pg_url).close()
+    me = str(uuid.uuid4())
+    purge_user(settings, me, purger=ListingPurger())
+    import psycopg
+
+    with psycopg.connect(pg_url) as conn:
+        rows = conn.execute(
+            "SELECT owner_tag, local_trace_id FROM ml.trace_sync_tombstone ORDER BY id"
+        ).fetchall()
+    assert rows[0] == (user_tag(me), None)
+    assert {r[1] for r in rows[1:]} == {"tr-a", "tr-b"}

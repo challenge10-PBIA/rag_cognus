@@ -330,6 +330,61 @@ def ensure_local_tracking(uri: str) -> str:
     )
 
 
+_SYNC_SCHEME = "databricks" + "://"
+_SYNC_REQUIRED = ("MLFLOW_SYNC_TRACKING_URI", "MLFLOW_SYNC_EXPERIMENT_ID")
+
+
+class SyncConfigError(ValueError):
+    """Spec 048 AC-2: chaves obrigatórias do sync faltando no .env (o CLI sai com código 2)."""
+
+    def __init__(self, missing: list[str]):
+        self.missing = list(missing)
+        super().__init__(
+            "Configuração do sync de traces faltando no .env: " + ", ".join(self.missing) + "."
+        )
+
+
+@dataclass(frozen=True)
+class SyncSettings:
+    """Destino do `rag-cognus sync-traces` (spec 048). Só leitura de config: não mexe no
+    tracking global do MLflow; o tracking em tempo real segue local (ensure_local_tracking)."""
+
+    tracking_uri: str
+    experiment_id: str
+    uc_catalog: str = "cognus"
+    uc_schema: str = "observability"
+    warehouse_id: str | None = None
+    batch_size: int = 2000
+    overlap_ms: int = 3_600_000
+    max_consecutive_failures: int = 5
+
+    def __post_init__(self):
+        if not self.tracking_uri.startswith(_SYNC_SCHEME):
+            raise ValueError(
+                f"MLFLOW_SYNC_TRACKING_URI deve começar com {_SYNC_SCHEME} "
+                "(ex.: perfil do ~/.databrickscfg)."
+            )
+        if not self.uc_schema.strip():
+            object.__setattr__(self, "uc_schema", "observability")
+        if self.uc_schema.strip().lower() == "gold":
+            raise ValueError(
+                "MLFLOW_SYNC_UC_SCHEMA não pode ser 'gold': a Gold é somente leitura. "
+                "Use um schema próprio (padrão: observability)."
+            )
+
+    @classmethod
+    def from_env(cls) -> SyncSettings:
+        values = {name: (os.getenv(name) or "").strip() for name in _SYNC_REQUIRED}
+        if missing := [name for name, value in values.items() if not value]:
+            raise SyncConfigError(missing)
+        return cls(
+            tracking_uri=values["MLFLOW_SYNC_TRACKING_URI"],
+            experiment_id=values["MLFLOW_SYNC_EXPERIMENT_ID"],
+            uc_schema=(os.getenv("MLFLOW_SYNC_UC_SCHEMA") or "").strip() or cls.uc_schema,
+            warehouse_id=(os.getenv("MLFLOW_TRACING_SQL_WAREHOUSE_ID") or "").strip() or None,
+        )
+
+
 def ensure_local_database(url: str) -> str:
     """Spec 041 AC-3: só PostgreSQL em loopback; os dados do app não saem da máquina."""
     parsed = urlparse(url)

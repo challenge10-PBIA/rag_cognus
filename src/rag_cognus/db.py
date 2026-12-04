@@ -199,6 +199,38 @@ CREATE TABLE ml.purge_queue (
     UNIQUE (kind, ref)
 );
 """,
+    # Spec 048: registro do envio de traces ao Databricks, tombstones LGPD e checkpoint.
+    # Só ids e pseudônimos, nenhum conteúdo.
+    4: """
+CREATE TABLE ml.trace_sync (
+    local_trace_id text PRIMARY KEY,
+    remote_trace_id text,
+    owner_tag text,
+    timestamp_ms bigint NOT NULL,
+    sent_at timestamptz NOT NULL DEFAULT now(),
+    deleted_at timestamptz
+);
+CREATE INDEX trace_sync_owner ON ml.trace_sync (owner_tag);
+CREATE TABLE ml.trace_sync_tombstone (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    owner_tag text,
+    local_trace_id text,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    propagated_at timestamptz,
+    CHECK ((owner_tag IS NULL) <> (local_trace_id IS NULL))
+);
+CREATE UNIQUE INDEX trace_sync_tombstone_owner
+    ON ml.trace_sync_tombstone (owner_tag) WHERE owner_tag IS NOT NULL;
+CREATE UNIQUE INDEX trace_sync_tombstone_trace
+    ON ml.trace_sync_tombstone (local_trace_id) WHERE local_trace_id IS NOT NULL;
+CREATE TABLE ml.trace_sync_state (
+    experiment_local text NOT NULL,
+    experiment_remote text NOT NULL,
+    watermark_ms bigint NOT NULL DEFAULT 0,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (experiment_local, experiment_remote)
+);
+""",
 }
 
 COMPONENTS = {"app": APP_MIGRATIONS, "ml": ML_MIGRATIONS}

@@ -13,7 +13,8 @@ The guard hook (hermes/hooks/guard.py) checks Bash command text and protected pa
 - Since spec 009 (2026-11-18): Bash text with `$…TOKEN/SECRET/PASSWORD/API_KEY` is blocked, and
   any Bash/Write/Edit content with a Grafana token literal (`glsa_`/`glc_` + 16+ chars). Tests
   that need a fake token build it by concatenation (`"gl" + "sa_" + ...`), see test_hermes_guard.py.
-- Bash text mentioning `rag-cognus evaluate` (even inside a heredoc that edits a doc/spec) is
+- Bash text mentioning `rag-cognus evaluate|sync-gold|sync-traces` (sync-traces since spec 048,
+  2026-12-02; even inside a heredoc that edits a doc/spec) is
   blocked as "acessa Databricks/LLM real"; also any `${...TOKEN}` in a python heredoc. Use Edit.
 - The harness pytest runs with `-x`: with a known expected failure, run
   `pytest -q --deselect <that test>` to prove the rest is green.

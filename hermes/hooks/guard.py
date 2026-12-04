@@ -22,10 +22,13 @@ DANGEROUS = [
     (r"\bgit\s+clean\s+-[a-z]*f", "git clean -f apaga arquivos não versionados"),
     (r"\bgit\s+checkout\s+--\s+\.", "git checkout -- . descarta alterações"),
     (
-        r"\brag-cognus\s+(sync-gold|evaluate)\b",
+        r"\brag-cognus\s+(sync-gold|sync-traces|evaluate)\b",
         "comando acessa Databricks/LLM real; peça ao usuário",
     ),
-    (r"databricks://", "tracking no Databricks é proibido neste projeto"),
+    (
+        r"databricks://",
+        "tracking em tempo real no Databricks é proibido; o sync lê o destino do .env",
+    ),
     (r"\bcat\s+\.env\b|\bprintenv\b.*TOKEN", "não exponha segredos do .env"),
     (
         r"\$\{?\w*(TOKEN|SECRET|PASSWORD|API_KEY)\b",

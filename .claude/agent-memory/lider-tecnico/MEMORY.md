@@ -1,0 +1,1 @@
+- [Tracing híbrido](project_tracing_hibrido.md) — traces no MLflow local; lote diário ao UC do Databricks num schema próprio (não na Gold)

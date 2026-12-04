@@ -414,3 +414,123 @@ def test_allowed_hosts_reject_non_service_names(monkeypatch, bad):  # 019 AC-A
     monkeypatch.setenv("MLFLOW_ALLOWED_HOSTS", bad)
     with pytest.raises(ValueError, match="MLFLOW_ALLOWED_HOSTS"):
         ensure_local_tracking("http://mlflow:5001")
+
+
+# --- Spec 048: settings do sync de traces (AC-1, AC-2) ---
+SYNC_ENV = (
+    "MLFLOW_SYNC_TRACKING_URI",
+    "MLFLOW_SYNC_EXPERIMENT_ID",
+    "MLFLOW_SYNC_UC_SCHEMA",
+    "MLFLOW_TRACING_SQL_WAREHOUSE_ID",
+)
+SYNC_URI = "databricks" + "://perfil-teste"
+
+
+@pytest.fixture
+def sync_env(monkeypatch):
+    for name in SYNC_ENV:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("MLFLOW_SYNC_TRACKING_URI", SYNC_URI)
+    monkeypatch.setenv("MLFLOW_SYNC_EXPERIMENT_ID", "123")
+    return monkeypatch
+
+
+def test_sync_settings_from_env(sync_env):  # 048 AC-2
+    from rag_cognus.config import SyncSettings
+
+    sync_env.setenv("MLFLOW_SYNC_UC_SCHEMA", "observability_dev")
+    sync_env.setenv("MLFLOW_TRACING_SQL_WAREHOUSE_ID", "wh-1")
+    s = SyncSettings.from_env()
+    assert s.tracking_uri == SYNC_URI
+    assert s.experiment_id == "123"
+    assert (s.uc_catalog, s.uc_schema, s.warehouse_id) == ("cognus", "observability_dev", "wh-1")
+    assert (s.batch_size, s.overlap_ms, s.max_consecutive_failures) == (2000, 3_600_000, 5)
+
+
+def test_sync_settings_default_schema_and_warehouse(sync_env):  # 048 AC-2
+    from rag_cognus.config import SyncSettings
+
+    sync_env.setenv("MLFLOW_SYNC_UC_SCHEMA", "  ")
+    s = SyncSettings.from_env()
+    assert s.uc_schema == "observability"
+    assert s.warehouse_id is None
+    assert SyncSettings(SYNC_URI, "1", uc_schema="").uc_schema == "observability"
+
+
+@pytest.mark.parametrize("schema", ["gold", "GOLD", "Gold"])
+def test_sync_settings_refuse_gold_schema(sync_env, schema):  # 048 AC-2
+    from rag_cognus.config import SyncSettings
+
+    sync_env.setenv("MLFLOW_SYNC_UC_SCHEMA", schema)
+    with pytest.raises(ValueError, match="somente leitura"):
+        SyncSettings.from_env()
+    with pytest.raises(ValueError, match="somente leitura"):
+        SyncSettings(SYNC_URI, "1", uc_schema=schema)
+
+
+@pytest.mark.parametrize("uri", ["http://127.0.0.1:5001", "sqlite:///x.db", "databricks"])
+def test_sync_settings_require_databricks_uri(sync_env, uri):  # 048 AC-2
+    from rag_cognus.config import SyncConfigError, SyncSettings
+
+    sync_env.setenv("MLFLOW_SYNC_TRACKING_URI", uri)
+    with pytest.raises(ValueError, match="MLFLOW_SYNC_TRACKING_URI") as info:
+        SyncSettings.from_env()
+    assert not isinstance(info.value, SyncConfigError)
+    with pytest.raises(ValueError, match="MLFLOW_SYNC_TRACKING_URI"):
+        SyncSettings(uri, "1")
+
+
+@pytest.mark.parametrize(
+    "unset",
+    [
+        ["MLFLOW_SYNC_TRACKING_URI"],
+        ["MLFLOW_SYNC_EXPERIMENT_ID"],
+        ["MLFLOW_SYNC_TRACKING_URI", "MLFLOW_SYNC_EXPERIMENT_ID"],
+    ],
+)
+def test_sync_settings_missing_keys(sync_env, unset):  # 048 AC-2
+    import mlflow
+
+    from rag_cognus.config import SyncConfigError, SyncSettings
+
+    for name in unset:
+        sync_env.setenv(name, " ")  # vazio conta como faltando
+    calls = []
+    sync_env.setattr(mlflow, "set_tracking_uri", lambda *a, **k: calls.append(a))
+    with pytest.raises(SyncConfigError) as info:
+        SyncSettings.from_env()
+    assert info.value.missing == unset
+    assert isinstance(info.value, ValueError)
+    for name in unset:
+        assert name in str(info.value)
+    assert "faltando" in str(info.value).lower()
+    assert calls == []
+
+
+def test_sync_settings_do_not_touch_global_tracking(sync_env):  # 048 AC-1
+    import mlflow
+
+    from rag_cognus.config import SyncSettings, ensure_local_tracking
+
+    before = mlflow.get_tracking_uri()
+    calls = []
+    sync_env.setattr(mlflow, "set_tracking_uri", lambda *a, **k: calls.append(a))
+    s = SyncSettings.from_env()
+    assert calls == []
+    assert mlflow.get_tracking_uri() == before
+    assert not before.startswith("databricks")
+    with pytest.raises(ValueError, match="não é um MLflow local"):
+        ensure_local_tracking(s.tracking_uri)
+    sync_env.setenv("MLFLOW_TRACKING_URI", s.tracking_uri)
+    with pytest.raises(ValueError, match="não é um MLflow local"):
+        Settings.from_env()
+
+
+def test_sync_settings_are_frozen(sync_env):  # 048 AC-2
+    import dataclasses
+
+    from rag_cognus.config import SyncSettings
+
+    s = SyncSettings.from_env()
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        s.uc_schema = "gold"

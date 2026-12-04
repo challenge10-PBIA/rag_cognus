@@ -69,3 +69,28 @@ def test_guard_bloqueia_token_em_arquivo(tool, tool_input):
 def test_guard_libera_uso_normal(tool, tool_input):
     proc = _run(tool, tool_input)
     assert proc.returncode == 0, proc.stderr
+
+
+# Spec 048 AC-14 — URI montada por concatenação para o guard não barrar comandos sobre o arquivo.
+DBX_URI = "databricks" + "://"
+
+
+def test_guard_bloqueia_uri_databricks_com_razao_do_sync():
+    proc = _run("terminal", {"command": f"MLFLOW_TRACKING_URI={DBX_URI} python x.py"})
+    assert proc.returncode == 2
+    assert "tracking em tempo real no Databricks é proibido" in proc.stderr
+    assert "o sync lê o destino do .env" in proc.stderr
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "rag-cognus " + "sync-traces",
+        ".venv/bin/rag-cognus " + "sync-traces --dry-run",
+        "rag-cognus " + "sync-gold",
+    ],
+)
+def test_guard_bloqueia_comandos_que_acessam_databricks_real(cmd):
+    proc = _run("terminal", {"command": cmd})
+    assert proc.returncode == 2
+    assert "acessa Databricks" in proc.stderr

@@ -119,4 +119,5 @@ as portas.
 
 - [Guia avançado](docs/guia-avancado.md): avaliação, agentes, voz, Hermes, Grafana e métricas.
 - [`AGENTS.md`](AGENTS.md): fluxo de desenvolvimento (spec → teste → harness).
+- [Sync diário de traces](deploy/launchd/README.md): LaunchAgent/cron do `rag-cognus sync-traces`.
 - [`specs/`](specs/): decisões de cada funcionalidade (019: Docker; 041: Postgres e pgvector).

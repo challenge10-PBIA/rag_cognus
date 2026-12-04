@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 from datetime import UTC, datetime
@@ -37,6 +38,75 @@ def trace_user_tags(user_id: str) -> dict[str, str]:
     return {USER_TAG: user_tag(user_id)}
 
 
+# ---------- tombstones do sync de traces (spec 048 AC-9/AC-10) ----------
+# Ficam aqui (e não em `trace_sync`) porque a API grava tombstones ao purgar e nunca importa o
+# módulo do sync. Só pseudônimo (`cognus.user`) ou id local do trace: nenhum conteúdo.
+SYNC_DB = "trace_sync.db"  # sem DATABASE_URL: SQLite ao lado do banco do app
+SYNC_SQLITE_DDL = """
+CREATE TABLE IF NOT EXISTS trace_sync (
+    local_trace_id text PRIMARY KEY,
+    remote_trace_id text,
+    owner_tag text,
+    timestamp_ms bigint NOT NULL,
+    sent_at text NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    deleted_at text
+);
+CREATE INDEX IF NOT EXISTS trace_sync_owner ON trace_sync (owner_tag);
+CREATE TABLE IF NOT EXISTS trace_sync_tombstone (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    owner_tag text,
+    local_trace_id text,
+    created_at text NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    propagated_at text,
+    CHECK ((owner_tag IS NULL) <> (local_trace_id IS NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS trace_sync_tombstone_owner
+    ON trace_sync_tombstone (owner_tag) WHERE owner_tag IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS trace_sync_tombstone_trace
+    ON trace_sync_tombstone (local_trace_id) WHERE local_trace_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS trace_sync_state (
+    experiment_local text NOT NULL,
+    experiment_remote text NOT NULL,
+    watermark_ms bigint NOT NULL DEFAULT 0,
+    updated_at text NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (experiment_local, experiment_remote)
+);
+"""
+# Mesmo SQL nos dois bancos (placeholder trocado no SQLite). Purga repetida reabre o tombstone.
+_TOMBSTONE_SQL = {
+    "owner_tag": "INSERT INTO ml.trace_sync_tombstone (owner_tag) VALUES (%s) "
+    "ON CONFLICT (owner_tag) WHERE owner_tag IS NOT NULL DO UPDATE SET propagated_at = NULL",
+    "local_trace_id": "INSERT INTO ml.trace_sync_tombstone (local_trace_id) VALUES (%s) "
+    "ON CONFLICT (local_trace_id) WHERE local_trace_id IS NOT NULL "
+    "DO UPDATE SET propagated_at = NULL",
+}
+
+
+def sync_sqlite(path: Path) -> sqlite3.Connection:
+    """Banco SQLite do sync (registro, tombstones, checkpoint), com o esquema criado."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, isolation_level=None)  # autocommit: cada escrita é durável
+    conn.executescript(SYNC_SQLITE_DDL)
+    return conn
+
+
+def write_tombstones(execute, owner_tags=(), trace_ids=(), *, sqlite: bool = False) -> None:
+    """Grava tombstones com `execute(sql, params)` (psycopg ou sqlite3). Idempotente."""
+    for column, refs in (("owner_tag", owner_tags), ("local_trace_id", trace_ids)):
+        sql = _TOMBSTONE_SQL[column]
+        if sqlite:
+            sql = sql.replace("ml.", "").replace("%s", "?")
+        for ref in dict.fromkeys(refs):
+            execute(sql, (ref,))
+
+
+def _tombstone_refs(items) -> tuple[list[str], list[str]]:
+    owners = [ref for kind, ref, _ in items if kind == "user_traces"]
+    traces = [ref for kind, ref, _ in items if kind == "trace"]
+    return owners, traces
+
+
 # ---------- fila durável ----------
 class _PgQueue:
     """`ml.purge_queue` (spec 043): kind + ref (id do trace/run, case_id ou pseudônimo)."""
@@ -51,12 +121,14 @@ class _PgQueue:
         self._conn.close()
 
     def add(self, items: list[tuple[str, str, str | None]], conn=None) -> None:
+        conn = conn or self._conn
         for kind, ref, dataset in items:
-            (conn or self._conn).execute(
+            conn.execute(
                 "INSERT INTO ml.purge_queue (kind, ref, dataset) VALUES (%s, %s, %s) "
                 "ON CONFLICT (kind, ref) DO NOTHING",
                 (kind, ref, dataset),
             )
+        write_tombstones(conn.execute, *_tombstone_refs(items))  # spec 048, mesma transação
 
     def items(self) -> list[tuple[int, str, str, str | None]]:
         return self._conn.execute(
@@ -97,6 +169,13 @@ class _FileQueue:
         tmp.replace(self.path)
 
     def add(self, items, conn=None) -> None:
+        owners, traces = _tombstone_refs(items)
+        if owners or traces:  # spec 048: antes da fila, para o sync nunca reenviar
+            db = sync_sqlite(self.path.parent / SYNC_DB)
+            try:
+                write_tombstones(db.execute, owners, traces, sqlite=True)
+            finally:
+                db.close()
         rows = self._load()
         seen = {(r["kind"], r["ref"]) for r in rows}
         next_id = max((r["id"] for r in rows), default=0) + 1
