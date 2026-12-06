@@ -332,3 +332,116 @@ def test_voice_status_without_piper_package(tmp_path, monkeypatch):
     s = settings(tmp_path)
     install_model(s)
     assert voice.voice_status(s)["voice_provider"] == "off"
+
+
+# ---------- spec 048: fila e nova tentativa no ElevenLabs ----------
+BUSY = b'{"detail":{"type":"rate_limit_error","code":"concurrent_limit_exceeded"}}'
+QUOTA = b'{"detail":{"type":"rate_limit_error","code":"quota_exceeded"}}'
+
+
+class ScriptedEleven:
+    """Responde em ordem (status, corpo); depois, 200 com áudio. Mede a concorrência."""
+
+    def __init__(self, script=(), delay=0.0):
+        import threading
+
+        self.script = list(script)
+        self.delay = delay
+        self.lock = threading.Lock()
+        self.active = 0
+        self.peak = 0
+        self.calls = 0
+
+    def handler(self, request):
+        import time
+
+        with self.lock:
+            self.calls += 1
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            step = self.script.pop(0) if self.script else (200, b"ID3mp3")
+        try:
+            time.sleep(self.delay)
+        finally:
+            with self.lock:
+                self.active -= 1
+        status, body = step
+        kind = "audio/mpeg" if status == 200 else "application/json"
+        return httpx.Response(status, content=body, headers={"content-type": kind})
+
+
+@pytest.fixture
+def scripted(monkeypatch):
+    holder = {}
+
+    def install(fake):
+        monkeypatch.setattr(
+            voice,
+            "_http_client",
+            lambda s: httpx.Client(
+                transport=httpx.MockTransport(fake.handler), timeout=s.tts_timeout
+            ),
+        )
+        holder["fake"] = fake
+        return fake
+
+    monkeypatch.setattr(voice, "_sleep", lambda s: None)
+    voice.reset_eleven_slots()
+    yield install
+    voice.reset_eleven_slots()
+
+
+def test_048_ac1_no_maximo_duas_ao_mesmo_tempo(tmp_path, scripted):
+    from concurrent.futures import ThreadPoolExecutor
+
+    fake = scripted(ScriptedEleven(delay=0.05))
+    s = eleven_settings(tmp_path)
+    with ThreadPoolExecutor(6) as ex:
+        results = list(
+            ex.map(lambda i: voice.synthesize(s, f"Fala {i}.", purpose="presentation"), range(6))
+        )
+    assert all(r.audio == b"ID3mp3" for r in results)
+    assert fake.peak <= 2
+    assert fake.calls == 6
+
+
+def test_048_ac2_ocupado_tenta_de_novo(tmp_path, scripted):
+    fake = scripted(ScriptedEleven([(429, BUSY)]))
+    result = voice.synthesize(eleven_settings(tmp_path), "Olá.", purpose="presentation")
+    assert result.audio == b"ID3mp3"
+    assert fake.calls == 2
+
+
+def test_048_ac3_desiste_depois_de_tres_tentativas_e_nao_repete_cota(tmp_path, scripted):
+    fake = scripted(ScriptedEleven([(429, BUSY)] * 4))
+    with pytest.raises(voice.VoiceUnavailable, match="limite"):
+        voice.synthesize(eleven_settings(tmp_path), "Olá.", purpose="presentation")
+    assert fake.calls == 4
+    quota = scripted(ScriptedEleven([(429, QUOTA)]))
+    with pytest.raises(voice.VoiceUnavailable, match="limite"):
+        voice.synthesize(eleven_settings(tmp_path), "Outra.", purpose="presentation")
+    assert quota.calls == 1
+
+
+def test_048_ac4_fila_cheia_avisa_ocupado(tmp_path, scripted, monkeypatch):
+    scripted(ScriptedEleven())
+    monkeypatch.setenv("ELEVENLABS_CONCURRENCY", "1")
+    voice.reset_eleven_slots()
+    slots = voice._eleven_slots()
+    assert slots.acquire(timeout=1)
+    try:
+        with pytest.raises(voice.VoiceUnavailable, match="ocupado"):
+            voice.synthesize(
+                eleven_settings(tmp_path, tts_timeout=0.05), "Olá.", purpose="presentation"
+            )
+    finally:
+        slots.release()
+
+
+def test_048_ac5_motivo_no_log_sem_chave(tmp_path, scripted, caplog):
+    scripted(ScriptedEleven([(503, b"{}")]))
+    with caplog.at_level("WARNING", logger="rag_cognus.voice"):
+        with pytest.raises(voice.VoiceUnavailable):
+            voice.synthesize(eleven_settings(tmp_path), "Olá.", purpose="presentation")
+    assert "erro 503" in caplog.text
+    assert "segredo-123" not in caplog.text

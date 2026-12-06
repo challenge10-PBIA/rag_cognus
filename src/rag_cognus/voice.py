@@ -16,6 +16,8 @@ import logging
 import os
 import re
 import tempfile
+import threading
+import time
 import wave
 from dataclasses import dataclass
 from functools import lru_cache
@@ -188,7 +190,66 @@ def _http_client(settings: Settings) -> httpx.Client:
     return httpx.Client(timeout=settings.tts_timeout)
 
 
+# Spec 048: a conta do ElevenLabs aceita poucas sínteses simultâneas (2 no plano atual). A API faz
+# fila e repete o "ocupado" (429 concurrent_limit_exceeded) em vez de cair para a voz do aparelho.
+BUSY_RETRIES = (0.4, 0.8, 1.2)
+_SLOTS_LOCK = threading.Lock()
+_SLOTS: threading.BoundedSemaphore | None = None
+_sleep = time.sleep
+
+
+def _eleven_slots() -> threading.BoundedSemaphore:
+    global _SLOTS
+    with _SLOTS_LOCK:
+        if _SLOTS is None:
+            try:
+                limit = max(1, int(os.getenv("ELEVENLABS_CONCURRENCY", "2")))
+            except ValueError:
+                limit = 2
+            _SLOTS = threading.BoundedSemaphore(limit)
+        return _SLOTS
+
+
+def reset_eleven_slots() -> None:
+    """Recria a fila na próxima síntese (testes ou troca de ELEVENLABS_CONCURRENCY)."""
+    global _SLOTS
+    with _SLOTS_LOCK:
+        _SLOTS = None
+
+
+def _busy(response: httpx.Response) -> bool:
+    return response.status_code == 429 and "concurrent_limit_exceeded" in response.text
+
+
 def _eleven_synthesize(settings: Settings, body: dict) -> bytes:
+    slots = _eleven_slots()
+    if not slots.acquire(timeout=settings.tts_timeout):
+        raise _unavailable("o ElevenLabs está ocupado com outras falas.")
+    try:
+        for wait in (*BUSY_RETRIES, None):
+            try:
+                return _eleven_once(settings, body)
+            except _Busy:
+                if wait is None:
+                    raise _unavailable(
+                        "limite do ElevenLabs atingido (falas simultâneas)."
+                    ) from None
+                _sleep(wait)
+    finally:
+        slots.release()
+    raise AssertionError("inalcançável")
+
+
+class _Busy(Exception):
+    """429 concurrent_limit_exceeded: vale tentar de novo daqui a pouco."""
+
+
+def _unavailable(reason: str) -> VoiceUnavailable:
+    log.warning("voz do ElevenLabs indisponível: %s", reason)  # spec 048 AC-5: sem chave/texto
+    return VoiceUnavailable(UNAVAILABLE + reason)
+
+
+def _eleven_once(settings: Settings, body: dict) -> bytes:
     url = ELEVEN_URL.format(voice_id=settings.elevenlabs_voice_id)
     headers = {"xi-api-key": settings.elevenlabs_api_key, "Accept": "audio/mpeg"}
     try:
@@ -197,20 +258,20 @@ def _eleven_synthesize(settings: Settings, body: dict) -> bytes:
                 url, params={"output_format": ELEVEN_FORMAT}, json=body, headers=headers
             )
     except httpx.TimeoutException:
-        raise VoiceUnavailable(
-            UNAVAILABLE + "o ElevenLabs demorou demais para responder."
-        ) from None
+        raise _unavailable("o ElevenLabs demorou demais para responder.") from None
     except httpx.HTTPError:
-        raise VoiceUnavailable(UNAVAILABLE + "sem conexão com o ElevenLabs.") from None
+        raise _unavailable("sem conexão com o ElevenLabs.") from None
     # A confirmar na doc: cota esgotada do plano gratuito pode vir como 401 "quota_exceeded".
     if response.status_code == 401:
-        raise VoiceUnavailable(UNAVAILABLE + "chave do ElevenLabs recusada ou cota esgotada.")
+        raise _unavailable("chave do ElevenLabs recusada ou cota esgotada.")
+    if _busy(response):
+        raise _Busy()
     if response.status_code == 429:
-        raise VoiceUnavailable(UNAVAILABLE + "limite do ElevenLabs atingido.")
+        raise _unavailable("limite do ElevenLabs atingido.")
     if response.status_code >= 400:
-        raise VoiceUnavailable(UNAVAILABLE + f"o ElevenLabs respondeu erro {response.status_code}.")
+        raise _unavailable(f"o ElevenLabs respondeu erro {response.status_code}.")
     if not response.headers.get("content-type", "").startswith("audio/") or not response.content:
-        raise VoiceUnavailable(UNAVAILABLE + "a resposta do ElevenLabs não é áudio.")
+        raise _unavailable("a resposta do ElevenLabs não é áudio.")
     return response.content
 
 
