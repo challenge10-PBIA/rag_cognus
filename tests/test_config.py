@@ -345,9 +345,6 @@ def test_env_example_keeps_current_options(clean_llm_env):  # 010 AC-9
         assert not set(SAMPLING) & set(options)
 
 
-@pytest.mark.xfail(
-    strict=True, reason="aguarda colar o bloco da spec 010 no .env.example (remova o xfail)"
-)
 def test_env_example_lists_llm_variables(clean_llm_env):  # 010 AC-9
     names = _load_env_example(clean_llm_env)
     assert set(LLM_VARS) <= set(names)

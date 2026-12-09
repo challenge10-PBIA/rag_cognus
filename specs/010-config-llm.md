@@ -1,6 +1,6 @@
 # 010 — Configuração do LLM por papel (gerador, juiz, rápido)
 
-- **Status:** implementada (IA, 2026-11-18); pendências no fim
+- **Status:** implementada (IA, 2026-11-18); AC-9 fechado em 2026-12-09 (`.env.example`)
 - **Módulos:** IA: `src/rag_cognus/llm.py`, `src/rag_cognus/chain.py`,
   `src/rag_cognus/judges.py`, `src/rag_cognus/evaluation.py`,
   `src/rag_cognus/agents/evidence.py`, `src/rag_cognus/agents/communication.py`,
@@ -134,7 +134,8 @@ modelo antes de usá-lo.
 | 6 | — | líder | `python hermes/harness/check.py` |
 
 ## Pendências (após a implementação da IA)
-- AC-9: colar o bloco de variáveis no `.env.example` e remover o `xfail(strict=True)` de
-  `test_env_example_lists_llm_variables`.
+- ~~AC-9: colar o bloco de variáveis no `.env.example` e remover o `xfail(strict=True)` de
+  `test_env_example_lists_llm_variables`.~~ Feito em 2026-12-09: o bloco usa os padrões atuais
+  (payload idêntico ao AC-1) e traz o valor recomendado em comentário.
 - O campo de amostragem `top_k` chama-se `llm_top_k` no `Settings`, porque `top_k` já é o
   `RAG_TOP_K`. A variável continua sendo `OLLAMA_TOP_K`.
